@@ -19,6 +19,7 @@ import io.surisoft.capi.service.OpenApiCallBuilder;
 import io.surisoft.capi.tracer.McpTracer;
 import io.surisoft.capi.utils.Constants;
 import io.surisoft.capi.utils.HttpUtils;
+import jakarta.annotation.Nullable;
 import io.undertow.Undertow;
 import io.undertow.UndertowOptions;
 import io.undertow.server.HttpServerExchange;
@@ -400,7 +401,8 @@ public class McpGateway implements AutoCloseable {
             List<McpTool> tools = new ArrayList<>(toolRegistry.getAllTools());
             tools.sort(Comparator.comparing(McpTool::getName, Comparator.nullsLast(Comparator.naturalOrder())));
             List<Map<String, Object>> toolList = new ArrayList<>();
-            // One decision per service, not per tool: a service exposing many tools is verified once.
+            // One decision per service and kind of tool, not per tool: a service exposing many tools
+            // is verified at most twice (its anonymous and its secured operations).
             Map<String, Boolean> visible = new HashMap<>();
             int filtered = 0;
             for (McpTool tool : tools) {
@@ -410,8 +412,8 @@ public class McpGateway implements AutoCloseable {
                 // must not leak inventory to unidentified callers. Services without a
                 // rego are unaffected.
                 McpToolRegistry.McpToolResolution resolution = toolRegistry.resolveToolByName(tool.getName());
-                if (resolution != null && !visible.computeIfAbsent(resolution.getService().getId(),
-                        id -> authorizeService(exchange, resolution.getService()).allowed())) {
+                if (resolution != null && !visible.computeIfAbsent(visibilityKey(resolution),
+                        key -> authorizeTool(exchange, resolution.getService(), resolution.getTool(), null, null).allowed())) {
                     filtered++;
                     continue;
                 }
@@ -502,7 +504,16 @@ public class McpGateway implements AutoCloseable {
             Service service = resolution.getService();
             if (mcpTracer != null) mcpTracer.setToolType(span, tool.isMcpServer());
 
-            AccessGate.Decision access = authorizeService(exchange, service);
+            // For a promoted tool, OPA sees the call as REST would: the operation's method and the
+            // REST path it maps to, so a policy written for the REST route decides the tool the same
+            // way. An unbuildable path is left to the dispatch below to report, after authorization.
+            String opaMethod = null;
+            String opaPath = null;
+            if (tool.isOpenApiPromoted()) {
+                opaMethod = tool.getHttpMethod();
+                opaPath = restPathOf(service, tool, params.get("arguments"));
+            }
+            AccessGate.Decision access = authorizeTool(exchange, service, tool, opaMethod, opaPath);
             if (!access.allowed()) {
                 if (mcpTracer != null) mcpTracer.setOutcome(span, Constants.CAPI_OUTCOME_POLICY_DENIED);
                 if (access.outcome() == AccessGate.Outcome.UNAUTHENTICATED) {
@@ -598,9 +609,40 @@ public class McpGateway implements AutoCloseable {
      * {@code Mcp-Session-Id} alone, so the token must be presented again for every call that needs it.
      */
     private AccessGate.Decision authorizeService(HttpServerExchange exchange, Service service) {
+        return authorizeTool(exchange, service, null, null, null);
+    }
+
+    /** {@code <rest contextPath>/<service>/<group>/<resolved operation path>}, or null when it cannot be built. */
+    @SuppressWarnings("unchecked")
+    private @Nullable String restPathOf(Service service, McpTool tool, Object arguments) {
+        Map<String, Object> argMap = arguments instanceof Map ? (Map<String, Object>) arguments : Map.of();
+        try {
+            String resolved = OpenApiCallBuilder.resolvePath(tool.getHttpPathTemplate(), argMap);
+            String contextPath = configuration.getRest() == null ? null : configuration.getRest().getContextPath();
+            if (contextPath == null || contextPath.equals("/")) {
+                contextPath = "";
+            }
+            String serviceContext = service.getContext() == null ? "" : service.getContext();
+            return contextPath + serviceContext + (resolved.startsWith("/") ? resolved : "/" + resolved);
+        } catch (OpenApiCallBuilder.OpenApiCallException e) {
+            return null;
+        }
+    }
+
+    /**
+     * {@link #authorizeService} for one tool. A tool promoted from an OpenAPI operation is decided
+     * like that operation on REST: with {@code secured: false}, an operation whose spec requires
+     * security needs authorizing and an anonymous one does not. Before, every promoted tool was
+     * judged at service level, so an operation REST refuses to anonymous callers was served
+     * anonymously over MCP.
+     */
+    private AccessGate.Decision authorizeTool(HttpServerExchange exchange, Service service, @Nullable McpTool tool,
+                                              @Nullable String method, @Nullable String path) {
         ServiceMeta meta = service.getServiceMeta();
         String opaRego = meta.getOpaRego() == null || meta.getOpaRego().isBlank() ? null : meta.getOpaRego();
-        if (!AccessGate.requiresAuthorization(meta.isSecured(), false, false, opaRego)) {
+        boolean fromSpec = tool != null && tool.isOpenApiPromoted();
+        boolean operationSecured = fromSpec && tool.isOperationSecured();
+        if (!AccessGate.requiresAuthorization(meta.isSecured(), fromSpec, operationSecured, opaRego)) {
             return OPEN;
         }
         String accessToken = null;
@@ -611,11 +653,19 @@ public class McpGateway implements AutoCloseable {
                 // unusable credential: the gate answers UNAUTHENTICATED
             }
         }
-        AccessGate.Decision decision = accessGate.authorize(service.getId(), meta.getSubscriptionGroup(), opaRego, accessToken);
+        AccessGate.Decision decision = accessGate.authorize(service.getId(), meta.getSubscriptionGroup(), opaRego, accessToken,
+                method, path, io.surisoft.capi.utils.ClientAddress.describe(exchange));
         if (!decision.allowed()) {
             log.debug("MCP access to {} refused: {}", service.getId(), decision.message());
         }
         return decision;
+    }
+
+    /** Tools sharing a key get the same decision from {@link #authorizeTool}. */
+    private static String visibilityKey(McpToolRegistry.McpToolResolution resolution) {
+        McpTool tool = resolution.getTool();
+        String kind = !tool.isOpenApiPromoted() ? "service" : tool.isOperationSecured() ? "secured-op" : "anonymous-op";
+        return resolution.getService().getId() + "|" + kind;
     }
 
     /**

@@ -198,6 +198,31 @@ class AccessGateTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    void client_reachesThePolicy_besideMethodAndPath() {
+        java.util.Map<String, Object> client = java.util.Map.of("ip", "203.0.113.7", "peer", "10.0.0.5",
+                "forwarded_for", List.of("203.0.113.7"));
+        new AccessGate(httpUtils, opa).authorize(SERVICE, null, POLICY, token(), "GET", "/orders", client);
+
+        org.mockito.ArgumentCaptor<java.util.Map<String, Object>> request = org.mockito.ArgumentCaptor.forClass(java.util.Map.class);
+        verify(opa).evaluate(eq(SERVICE), eq(POLICY), anyString(), eq(true), request.capture());
+        assertEquals(client, request.getValue().get("client"));
+        assertEquals("GET", request.getValue().get("method"));
+    }
+
+    @Test
+    void client_isNotChecked_whenTheCallStopsBeforeOpa() {
+        // Phase-1 limitation, on purpose: an address is only seen by OPA on calls that reach it.
+        java.util.Map<String, Object> client = java.util.Map.of("ip", "203.0.113.7");
+        AccessGate gate = new AccessGate(httpUtils, opa);
+        assertEquals(UNAUTHENTICATED, gate.authorize(SERVICE, null, POLICY, null, "GET", "/orders", client).outcome());
+        assertEquals(UNAUTHENTICATED, gate.authorize(SERVICE, null, POLICY, "not-a-jwt", "GET", "/orders", client).outcome());
+        assertTrue(gate.authorize(SERVICE, "premium", null, token("premium"), "GET", "/orders", client).allowed(),
+                "a service without opa-rego never consults OPA");
+        verify(opa, never()).evaluate(anyString(), anyString(), anyString(), anyBoolean(), any());
+    }
+
+    @Test
     void allowed_carriesTheVerifiedClaims() throws Exception {
         AccessGate.Decision decision = new AccessGate(httpUtils, opa).authorize(SERVICE, "premium", null, token("premium"));
         assertTrue(decision.allowed());

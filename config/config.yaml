@@ -1,5 +1,5 @@
 capi:
-  version: 2.25.7
+  version: 2.25.8
   instanceName: default
   strictToInstanceName: false
   publicEndpoint: http://localhost:8380/api/
@@ -72,6 +72,9 @@ capi:
     # Refuse a path with a "." or ".." SEGMENT (400). Observes only while false — watch
     # capi_dot_segment_requests_total{action="observed"} first. /range/1..10 is unaffected.
     rejectDotSegments: false
+    # Only route under contextPath; /orders/v1/x then gets the 404 of an unknown route instead of
+    # reaching the same backend as /api/orders/v1/x. Watch capi_context_path_total{action="observed"}.
+    requireContextPath: false
     ioThreads: 4
     connectionRequestTimeout: 5000
     requestTimeout: 5000
@@ -170,6 +173,11 @@ capi:
     cookieName:
     keys:
       - https://localhost:8080/keycloak/realms/capi/protocol/openid-connect/certs
+    # Re-fetch the keys every 5 min (and early on an unknown kid); 0 = fetch once at startup.
+    keysRefreshInterval: 300000
+    # Optional: accept only these iss values / tokens whose aud holds one of these. Empty = any.
+    issuers: []
+    audiences: []
   opa:
     enabled: false
     # One combined bundle (.tar.gz, multiple entrypoints), e.g.
@@ -218,6 +226,7 @@ capi:
     service: capi
     destination: localhost:5444
     filePath:
+    logSubject: false
   throttle:
     enabled: false
     kubernetesNamespace:

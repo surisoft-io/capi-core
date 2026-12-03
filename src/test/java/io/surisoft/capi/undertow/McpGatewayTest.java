@@ -31,6 +31,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -933,6 +934,48 @@ class McpGatewayTest {
     @Test
     void getSessionStore_returnsStore() {
         assertNotNull(mcpGateway.getSessionStore());
+    }
+
+    /**
+     * A secured: false service promoted from a spec with one secured and one anonymous operation:
+     * an anonymous caller sees and calls only the anonymous one, as REST would let it.
+     */
+    @Test
+    void promotedTools_securedOperation_isNeitherListedNorCallableAnonymously() throws Exception {
+        io.swagger.v3.oas.models.OpenAPI api = new io.swagger.v3.oas.models.OpenAPI();
+        io.swagger.v3.oas.models.Paths paths = new io.swagger.v3.oas.models.Paths();
+        io.swagger.v3.oas.models.Operation secured = new io.swagger.v3.oas.models.Operation();
+        secured.setOperationId("deleteOrder");
+        secured.setSecurity(List.of(new io.swagger.v3.oas.models.security.SecurityRequirement().addList("bearer")));
+        io.swagger.v3.oas.models.Operation anonymous = new io.swagger.v3.oas.models.Operation();
+        anonymous.setOperationId("listOrders");
+        io.swagger.v3.oas.models.PathItem item = new io.swagger.v3.oas.models.PathItem();
+        item.setDelete(secured);
+        item.setGet(anonymous);
+        paths.addPathItem("/orders", item);
+        api.setPaths(paths);
+
+        Service service = new Service();
+        service.setId("orders:v1");
+        service.setName("orders");
+        ServiceMeta meta = new ServiceMeta();
+        meta.setSecured(false);
+        meta.handleUnknown(io.surisoft.capi.utils.Constants.MCP_META_FROM_OPENAPI, "true");
+        service.setServiceMeta(meta);
+        service.setOpenAPI(api);
+        serviceCache.put(service.getId(), service);
+
+        String sessionId = initializeSession();
+        String listBody = objectMapper.writeValueAsString(Map.of("jsonrpc", "2.0", "method", "tools/list", "id", 2));
+        String listed = sendPostWithSession("/mcp", listBody, sessionId).body();
+        assertTrue(listed.contains("listOrders"), listed);
+        assertFalse(listed.contains("deleteOrder"), "a secured operation must not be listed to an anonymous caller");
+
+        String callBody = objectMapper.writeValueAsString(Map.of("jsonrpc", "2.0", "method", "tools/call", "id", 3,
+                "params", Map.of("name", "deleteOrder", "arguments", Map.of())));
+        HttpResponse<String> call = sendPostWithSession("/mcp", callBody, sessionId);
+        assertTrue(call.body().contains("No authorization rule declared"),
+                "refused as REST refuses it (no group, no policy), not served: " + call.body());
     }
 
     private String initializeSession() throws Exception {

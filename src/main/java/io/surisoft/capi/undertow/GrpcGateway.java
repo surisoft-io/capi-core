@@ -135,7 +135,8 @@ public class GrpcGateway {
                     }
                 }
                 AccessGate.Decision decision = new AccessGate(httpUtils, opaWasmService).authorize(
-                        grpcClient.getCanonicalServiceId(), grpcClient.getSubscriptionRole(), grpcClient.getOpaRego(), accessToken);
+                        grpcClient.getCanonicalServiceId(), grpcClient.getSubscriptionRole(), grpcClient.getOpaRego(), accessToken,
+                        null, null, io.surisoft.capi.utils.ClientAddress.describe(httpServerExchange));
                 switch (decision.outcome()) {
                     case ALLOWED -> { }
                     case UNAUTHENTICATED -> {

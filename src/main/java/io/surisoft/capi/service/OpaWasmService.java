@@ -432,9 +432,8 @@ public class OpaWasmService {
     /**
      * The OPA input. For a token: its claims at the top level (what existing policies read, e.g.
      * {@code input.azp}), the same claims under {@code input.token} (the documented shape), then
-     * {@code service}, {@code method} and {@code path}. Those last three are written after the
-     * claims, so a token carrying a {@code service}, {@code method} or {@code path} claim cannot
-     * impersonate the request (CAPI-05).
+     * {@code service}, {@code method}, {@code path} and {@code client}. Those are written after the
+     * claims, so a token carrying a claim of the same name cannot impersonate the request (CAPI-05).
      */
     String buildInput(String serviceId, String value, boolean isAccessToken, @Nullable Map<String, Object> request) {
         try {

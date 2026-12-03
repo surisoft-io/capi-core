@@ -48,10 +48,10 @@ class AccessLogEncodingTest {
     private JsonNode encodeAccessLine() throws Exception {
         accessLogger.info("{} {} {} {}ms {}",
                 v("http_method", "GET"),
-                v("http_path", "/capi/cc-prod/eac-pmm-ors-data-backend/organisations/list"),
+                v("http_path", "/capi/orders/v1/orders/list"),
                 v("http_status", 200),
                 v("duration_ms", 29L),
-                v("client_ip", "79.191.139.68"));
+                v("client_ip", "203.0.113.7"));
 
         LogstashEncoder encoder = new LogstashEncoder();
         encoder.setContext((LoggerContext) LoggerFactory.getILoggerFactory());
@@ -66,11 +66,11 @@ class AccessLogEncodingTest {
         JsonNode json = encodeAccessLine();
 
         assertEquals("GET", json.path("http_method").asText());
-        assertEquals("/capi/cc-prod/eac-pmm-ors-data-backend/organisations/list",
+        assertEquals("/capi/orders/v1/orders/list",
                 json.path("http_path").asText());
         assertEquals(200, json.path("http_status").asInt());
         assertEquals(29, json.path("duration_ms").asLong());
-        assertEquals("79.191.139.68", json.path("client_ip").asText());
+        assertEquals("203.0.113.7", json.path("client_ip").asText());
     }
 
     @Test
@@ -85,8 +85,32 @@ class AccessLogEncodingTest {
     void messageIsRetainedUnchangedForExistingConsumers() throws Exception {
         JsonNode json = encodeAccessLine();
 
-        assertEquals("GET /capi/cc-prod/eac-pmm-ors-data-backend/organisations/list 200 29ms 79.191.139.68",
+        assertEquals("GET /capi/orders/v1/orders/list 200 29ms 203.0.113.7",
                 json.path("message").asText());
+    }
+
+    @Test
+    void extraFields_areJsonOnly_andTheChainIsOneString() throws Exception {
+        accessLogger.info("{} {} {} {}ms {}",
+                v("http_method", "GET"), v("http_path", "/capi/orders/v1"), v("http_status", 200),
+                v("duration_ms", 3L), v("client_ip", "203.0.113.7"),
+                v("user_agent", "okhttp/4.11.0"),
+                v("forwarded_for", "203.0.113.7, 198.51.100.2"),
+                v("peer", "10.0.0.5"),
+                v("response_bytes", 11L));
+
+        LogstashEncoder encoder = new LogstashEncoder();
+        encoder.setContext((LoggerContext) LoggerFactory.getILoggerFactory());
+        encoder.start();
+        JsonNode json = MAPPER.readTree(encoder.encode(captured.list.get(0)));
+
+        assertEquals("GET /capi/orders/v1 200 3ms 203.0.113.7", json.path("message").asText(),
+                "arguments without a placeholder stay out of the plain-text line");
+        assertEquals("okhttp/4.11.0", json.path("user_agent").asText());
+        assertEquals("203.0.113.7, 198.51.100.2", json.path("forwarded_for").asText(),
+                "a string, so a pipeline that flattens arrays keeps one field");
+        assertEquals("10.0.0.5", json.path("peer").asText());
+        assertTrue(json.path("response_bytes").isNumber());
     }
 
     @Test

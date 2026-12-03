@@ -26,6 +26,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import javax.net.ssl.SSLContext;
+
+import static net.logstash.logback.argument.StructuredArguments.v;
 import java.util.List;
 import java.util.Map;
 
@@ -136,20 +138,16 @@ public class WebsocketGateway {
                         }
                     } finally {
                         long durationMs = (System.nanoTime() - startNanos) / 1_000_000;
-                        String originalIp = "unknown";
-                        java.net.InetAddress addr = httpServerExchange.getSourceAddress().getAddress();
-                        if(addr != null) {
-                            originalIp = addr.getHostAddress();
-                        }
-                        if(httpServerExchange.getRequestHeaders().contains("X-Forwarded-For")) {
-                            originalIp = httpServerExchange.getRequestHeaders().get("X-Forwarded-For").getFirst();
-                        }
-                        ACCESS_LOG.info("{} {} {} {}ms {}",
-                                httpServerExchange.getRequestMethod(),
-                                httpServerExchange.getRequestPath(),
-                                httpServerExchange.getStatusCode(),
-                                durationMs,
-                                originalIp);
+                        // Same fields as the REST access log: the leftmost entry, not the whole first
+                        // X-Forwarded-For line, and the JSON-only fields after the five line fields.
+                        ACCESS_LOG.info("{} {} {} {}ms {}", io.surisoft.capi.utils.AccessLogFields.arguments(
+                                new Object[] {
+                                        v("http_method", httpServerExchange.getRequestMethod().toString()),
+                                        v("http_path", httpServerExchange.getRequestPath()),
+                                        v("http_status", httpServerExchange.getStatusCode()),
+                                        v("duration_ms", durationMs),
+                                        v("client_ip", io.surisoft.capi.utils.ClientAddress.clientIp(httpServerExchange))},
+                                httpServerExchange, accessLogSubject));
                     }
 
                 });
@@ -198,6 +196,13 @@ public class WebsocketGateway {
     }
 
     /** Origins allowed to open a WebSocket. Shares the CORS allowlist. */
+    /** Off by default: {@code sub} identifies a person. Only a subject the gate verified is ever logged. */
+    private boolean accessLogSubject;
+
+    public void setAccessLogSubject(boolean accessLogSubject) {
+        this.accessLogSubject = accessLogSubject;
+    }
+
     /** Token verification for protected services. Absent = every protected upgrade is refused. */
     public void setHttpUtils(@Nullable HttpUtils httpUtils) {
         this.httpUtils = httpUtils;
@@ -237,7 +242,14 @@ public class WebsocketGateway {
         }
         AccessGate.Decision decision = new AccessGate(httpUtils, opaWasmService).authorize(
                 websocketClient.getCanonicalServiceId(), websocketClient.getSubscriptionRole(),
-                websocketClient.getOpaRego(), accessToken);
+                websocketClient.getOpaRego(), accessToken, null, null,
+                io.surisoft.capi.utils.ClientAddress.describe(exchange));
+        if (decision.allowed() && accessLogSubject && decision.claims() != null
+                && decision.claims().getSubject() != null) {
+            // Taken from the claims the gate verified, never from the raw token.
+            exchange.putAttachment(io.surisoft.capi.utils.AccessLogFields.VERIFIED_SUBJECT,
+                    decision.claims().getSubject());
+        }
         return switch (decision.outcome()) {
             case ALLOWED -> 0;
             case UNAUTHENTICATED -> Constants.UNAUTHORIZED_CODE;

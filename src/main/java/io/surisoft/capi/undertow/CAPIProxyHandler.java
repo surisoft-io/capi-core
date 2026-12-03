@@ -149,12 +149,67 @@ public final class CAPIProxyHandler implements HttpHandler {
         exchange.dispatch(exchange.isInIoThread() ? SameThreadExecutor.INSTANCE : exchange.getIoThread(), clientHandler);
     }
 
+    /** The Connection tokens that are not header names; anything else in Connection names a header. */
+    private static final Set<String> CONNECTION_OPTIONS = Set.of("close", "keep-alive", "upgrade");
+
+    /**
+     * Headers the Connection header names as hop-by-hop (RFC 9110 §7.6.1), lowercased. Upgrade is
+     * never among them: the WebSocket handshake needs it to reach the backend.
+     */
+    static Set<String> connectionNominated(final HeaderMap headers) {
+        HeaderValues connection = headers.get(Headers.CONNECTION);
+        if (connection == null || connection.isEmpty()) {
+            return Set.of();
+        }
+        Set<String> nominated = new java.util.HashSet<>();
+        for (String line : connection) {
+            for (String token : line.split(",")) {
+                String name = token.trim().toLowerCase(java.util.Locale.ROOT);
+                if (!name.isEmpty() && !CONNECTION_OPTIONS.contains(name)) {
+                    nominated.add(name);
+                }
+            }
+        }
+        return nominated;
+    }
+
+    /** Connection reduced to its options, or null when none is left. */
+    private static String connectionOptions(final HeaderValues connection) {
+        StringJoiner kept = new StringJoiner(", ");
+        for (String line : connection) {
+            for (String token : line.split(",")) {
+                String trimmed = token.trim();
+                if (CONNECTION_OPTIONS.contains(trimmed.toLowerCase(java.util.Locale.ROOT))) {
+                    kept.add(trimmed);
+                }
+            }
+        }
+        return kept.length() == 0 ? null : kept.toString();
+    }
+
     static void copyHeaders(final HttpServerExchange exchange, final HeaderMap to, final HeaderMap from) {
+        // A header the sender marked hop-by-hop ends at this hop. Forwarding the nomination as well
+        // would let a hop after CAPI drop headers CAPI itself sets, such as X-Forwarded-For.
+        Set<String> nominated = connectionNominated(from);
         long f = from.fastIterateNonEmpty();
         HeaderValues values;
         while (f != -1L) {
             values = from.fiCurrent(f);
             HttpString headerName = values.getHeaderName();
+            if (!nominated.isEmpty() && nominated.contains(headerName.toString().toLowerCase(java.util.Locale.ROOT))) {
+                f = from.fiNextNonEmpty(f);
+                continue;
+            }
+            if (Headers.CONNECTION.equals(headerName)) {
+                if (!to.contains(headerName)) {
+                    String options = connectionOptions(values);
+                    if (options != null) {
+                        to.put(Headers.CONNECTION, options);
+                    }
+                }
+                f = from.fiNextNonEmpty(f);
+                continue;
+            }
             if(!to.contains(headerName) && !FILTERED_HEADERS.contains(headerName)) {
                 if (headerName.toString().equals("HTTP2-Settings")) {
                     final OptionMap options = exchange.getConnection().getUndertowOptions();

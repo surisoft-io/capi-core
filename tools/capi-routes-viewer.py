@@ -5,7 +5,7 @@ admin API (routes, invalid services, per-service detail and the trust store).
 
 The admin API sends no CORS headers, so a browser page cannot call it directly. This helper runs on
 your machine, listens on 127.0.0.1 only, and forwards to a fixed set of paths — it is not a general
-proxy. Reads: /info/routes, /info/invalid-services, /info/truststore, /info/capi, /info/health, and /info/routes/<id> and
+proxy. Reads: /info/routes, /info/wsroutes, /info/webdavroutes, /info/invalid-services, /info/truststore, /info/capi, /info/health, and /info/routes/<id> and
 /info/openapi/<id> for one service. Writes, the trust store only: PUT /info/truststore (one PEM
 certificate) and DELETE /info/truststore/<alias>.
 
@@ -32,7 +32,8 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-ALLOWED_PATHS = ("/info/routes", "/info/invalid-services", "/info/truststore", "/info/capi", "/info/health")
+ALLOWED_PATHS = ("/info/routes", "/info/invalid-services", "/info/truststore", "/info/capi", "/info/health",
+                 "/info/wsroutes", "/info/webdavroutes")
 # Per-service detail: the cached service (meta) and the spec CAPI loaded for it.
 SERVICE_PATH = re.compile(r"^/info/(routes|openapi)/[A-Za-z0-9._~-]+:[A-Za-z0-9._~-]+$")
 TRUSTSTORE = "/info/truststore"

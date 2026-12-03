@@ -96,6 +96,7 @@ public class OpenApiToMcpPromoter {
                 tool.setTimeout(defaultTimeout);
                 tool.setHttpMethod(method.name());
                 tool.setHttpPathTemplate(path);
+                tool.setOperationSecured(io.surisoft.capi.oidc.AccessGate.operationRequiresSecurity(api, operation));
                 tool.setDescription(buildDescription(operation, method, path));
                 tool.setInputSchema(buildInputSchema(operation, item));
                 tool.setOutputSchema(buildOutputSchema(operation));

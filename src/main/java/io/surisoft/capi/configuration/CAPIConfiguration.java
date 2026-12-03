@@ -151,6 +151,36 @@ public class CAPIConfiguration {
         private boolean allowQueryParameterToken = true;
         private String cookieName;
         private List<String> keys;
+        /** How often the JWKS keys are re-fetched, in ms; 0 fetches them once at startup only. */
+        private long keysRefreshInterval = io.surisoft.capi.oidc.Oauth2Provider.DEFAULT_REFRESH_INTERVAL_MS;
+        /** Accepted {@code iss} values; empty accepts any issuer whose key is in {@code keys}. */
+        private List<String> issuers;
+        /** Accepted {@code aud} values (a token needs one of them); empty accepts any audience. */
+        private List<String> audiences;
+
+        public long getKeysRefreshInterval() {
+            return keysRefreshInterval;
+        }
+
+        public void setKeysRefreshInterval(long keysRefreshInterval) {
+            this.keysRefreshInterval = keysRefreshInterval;
+        }
+
+        public List<String> getIssuers() {
+            return issuers;
+        }
+
+        public void setIssuers(List<String> issuers) {
+            this.issuers = issuers;
+        }
+
+        public List<String> getAudiences() {
+            return audiences;
+        }
+
+        public void setAudiences(List<String> audiences) {
+            this.audiences = audiences;
+        }
 
         public boolean isEnabled() {
             return enabled;
@@ -302,6 +332,13 @@ public class CAPIConfiguration {
          * traffic, then turn it on.
          */
         private boolean rejectDotSegments = false;
+        /**
+         * Refuse a request whose path does not start with {@code contextPath} with the 404 of an
+         * unknown route. Off by default: without it {@code /orders/v1/x} reaches the same backend as
+         * {@code /api/orders/v1/x}, and existing callers may rely on that. Calls that use the
+         * unprefixed form are counted either way ({@code capi_context_path_total}).
+         */
+        private boolean requireContextPath = false;
         private int port;
         private String listeningAddress;
         private String contextPath;
@@ -333,6 +370,14 @@ public class CAPIConfiguration {
         }
         public void setEnabled(boolean enabled) {
             this.enabled = enabled;
+        }
+
+        public boolean isRequireContextPath() {
+            return requireContextPath;
+        }
+
+        public void setRequireContextPath(boolean requireContextPath) {
+            this.requireContextPath = requireContextPath;
         }
 
         public boolean isRejectDotSegments() {
@@ -587,6 +632,18 @@ public class CAPIConfiguration {
         private String service;
         private String destination;
         private String filePath;
+        /**
+         * Add the token's {@code sub} to each REST access-log entry as {@code user_subject}, only for a
+         * request whose token an authorization gate verified. Off by default: it identifies a person.
+         */
+        private boolean logSubject;
+
+        public boolean isLogSubject() {
+            return logSubject;
+        }
+        public void setLogSubject(boolean logSubject) {
+            this.logSubject = logSubject;
+        }
 
         public boolean isEnabled() {
             return enabled;

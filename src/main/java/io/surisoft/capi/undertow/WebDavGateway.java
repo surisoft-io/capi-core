@@ -49,6 +49,10 @@ public class WebDavGateway {
 
     private static final HttpString DAV_DEPTH = new HttpString(Constants.WEBDAV_HEADER_DEPTH);
     /** Carries a token resolved from the session path prefix to the authorization gate. */
+    /** The Destination of a COPY/MOVE in the same path space as the request path (session prefix removed). */
+    private static final io.undertow.util.AttachmentKey<String> DESTINATION_PATH =
+            io.undertow.util.AttachmentKey.create(String.class);
+    private static final HttpString DAV_DESTINATION = new HttpString(Constants.WEBDAV_HEADER_DESTINATION);
     private static final io.undertow.util.AttachmentKey<String> PATH_TOKEN =
             io.undertow.util.AttachmentKey.create(String.class);
 
@@ -184,7 +188,8 @@ public class WebDavGateway {
 
         // The request path and the Destination header are both attacker-influenced filenames, so the
         // dot-segment guard matters more here than on REST. Reuses RestGateway's segment-wise check
-        // (a pure static in this package) rather than a second copy that could drift from it.
+        // (a pure static in this package) rather than a second copy that could drift from it. The
+        // Destination gets the same check, and its own authorization, in checkDestination().
         if (RestGateway.containsDotSegment(requestPath)) {
             log.debug("WebDAV request rejected, dot segment in path: {}", requestPath);
             exchange.setStatusCode(Constants.BAD_REQUEST_CODE);
@@ -203,6 +208,10 @@ public class WebDavGateway {
             exchange.setStatusCode(Constants.FORBIDDEN_CODE);
             exchange.endExchange();
             return;
+        }
+
+        if (("COPY".equals(method) || "MOVE".equals(method)) && !checkDestination(exchange, client, hostMode)) {
+            return; // checkDestination() has written the status and ended the exchange
         }
 
         if (!authorize(exchange, client)) {
@@ -262,15 +271,7 @@ public class WebDavGateway {
             return null;
         }
         String host = hostHeader(exchange);
-        if (host == null) {
-            return null;
-        }
-        for (WebDavClient candidate : webDavClients.values()) {
-            if (candidate.getWebdavHost() != null && candidate.getWebdavHost().equals(host)) {
-                return candidate;
-            }
-        }
-        return null;
+        return host == null ? null : clientForHost(host);
     }
 
     /** Host header, lowercased and with any port removed. IPv6 literals keep their brackets. */
@@ -480,6 +481,90 @@ public class WebDavGateway {
      * with {@code secured: false} and {@code opa-rego}, OPA was handed an unverified token, and with
      * no OPA engine configured the service was open (CAPI-02).
      */
+    // ---- COPY / MOVE Destination ----
+
+    /**
+     * A COPY or MOVE writes to its {@code Destination}, so that path must pass what the request path
+     * passes: no dot segments, the same service, and (in {@link #authorize}) the authorization gate.
+     * Before, only the source was checked, so a policy scoped by path could be sidestepped by moving
+     * an allowed file onto a path it protects. The header still reaches the backend unchanged.
+     *
+     * @return false when refused, with the response written
+     */
+    private boolean checkDestination(HttpServerExchange exchange, WebDavClient client, boolean hostMode) {
+        String header = exchange.getRequestHeaders().getFirst(DAV_DESTINATION);
+        if (header == null || header.isBlank()) {
+            return true; // required by RFC 4918; the backend answers 400 for its absence
+        }
+        java.net.URI destination;
+        try {
+            destination = new java.net.URI(header.trim());
+        } catch (java.net.URISyntaxException e) {
+            log.debug("WebDAV {} refused, unparsable Destination", exchange.getRequestMethod());
+            exchange.setStatusCode(Constants.BAD_REQUEST_CODE);
+            exchange.endExchange();
+            return false;
+        }
+        String rawPath = destination.getRawPath();
+        String path = destination.getPath();
+        if (rawPath == null || path == null || !path.startsWith("/")) {
+            exchange.setStatusCode(Constants.BAD_REQUEST_CODE);
+            exchange.endExchange();
+            return false;
+        }
+        if (RestGateway.containsDotSegment(rawPath) || RestGateway.containsDotSegment(path)) {
+            log.debug("WebDAV {} refused, dot segment in Destination: {}", exchange.getRequestMethod(), rawPath);
+            exchange.setStatusCode(Constants.BAD_REQUEST_CODE);
+            exchange.endExchange();
+            return false;
+        }
+
+        path = withoutSessionPrefix(path);
+        boolean sameService;
+        if (hostMode) {
+            // The host picked the service, so the Destination's host must pick the same one. A
+            // relative Destination stays on this host.
+            String host = destination.getHost();
+            sameService = host == null || client == clientForHost(host.toLowerCase(Locale.ROOT));
+        } else {
+            // The service's own /{service}/{group} segments, wherever they start: a proxy in front of
+            // CAPI may strip a public prefix from the request line, but not from the header the client
+            // wrote. Authorization then sees the path from there on, the request's own path space.
+            int at = (path + "/").indexOf(client.getServiceId() + "/");
+            sameService = at >= 0;
+            if (sameService) {
+                path = path.substring(at);
+            }
+        }
+        if (!sameService) {
+            log.debug("WebDAV {} refused, Destination outside {}", exchange.getRequestMethod(), client.getServiceId());
+            exchange.setStatusCode(Constants.FORBIDDEN_CODE);
+            exchange.endExchange();
+            return false;
+        }
+        exchange.putAttachment(DESTINATION_PATH, path);
+        return true;
+    }
+
+    /** {@code /<prefix>/<id>/rest} → {@code /rest}; the id is not resolved, the source request carried it. */
+    private String withoutSessionPrefix(String path) {
+        String prefix = config.getSessionPathPrefix();
+        if (sessionStore == null || prefix == null || prefix.isBlank() || !path.startsWith(prefix)) {
+            return path;
+        }
+        int idEnd = path.indexOf('/', prefix.length());
+        return idEnd < 0 ? "/" : path.substring(idEnd);
+    }
+
+    private @Nullable WebDavClient clientForHost(String host) {
+        for (WebDavClient candidate : webDavClients.values()) {
+            if (candidate.getWebdavHost() != null && candidate.getWebdavHost().equals(host)) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
     private boolean authorize(HttpServerExchange exchange, WebDavClient client) {
         String opaRego = client.getOpaRego() == null || client.getOpaRego().isBlank() ? null : client.getOpaRego();
         if (!AccessGate.requiresAuthorization(client.requiresSubscription(), false, false, opaRego)) {
@@ -519,10 +604,17 @@ public class WebDavGateway {
             return false;
         }
 
-        AccessGate.Decision decision = new AccessGate(httpUtils, opaWasmService)
-                .authorize(client.getServiceId(), client.getSubscriptionRole(), opaRego, accessToken,
-                        exchange.getRequestMethod() != null ? exchange.getRequestMethod().toString() : null,
-                        exchange.getRequestPath());
+        AccessGate gate = new AccessGate(httpUtils, opaWasmService);
+        String requestMethod = exchange.getRequestMethod() != null ? exchange.getRequestMethod().toString() : null;
+        java.util.Map<String, Object> clientAddress = io.surisoft.capi.utils.ClientAddress.describe(exchange);
+        AccessGate.Decision decision = gate.authorize(client.getServiceId(), client.getSubscriptionRole(), opaRego,
+                accessToken, requestMethod, exchange.getRequestPath(), clientAddress);
+        String destinationPath = exchange.getAttachment(DESTINATION_PATH);
+        if (decision.allowed() && destinationPath != null) {
+            // The same question for the path being written: a policy scoped by path sees both.
+            decision = gate.authorize(client.getServiceId(), client.getSubscriptionRole(), opaRego,
+                    accessToken, requestMethod, destinationPath, clientAddress);
+        }
         switch (decision.outcome()) {
             case ALLOWED -> {
                 return true;

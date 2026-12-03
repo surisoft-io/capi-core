@@ -209,6 +209,38 @@ class CAPIProxyHandlerTest {
     }
 
     @Test
+    void copyHeaders_headersNamedInConnection_endAtThisHop() {
+        HeaderMap from = new HeaderMap();
+        HeaderMap to = new HeaderMap();
+        from.put(Headers.CONNECTION, "keep-alive, X-Secret-Hop");
+        from.add(Headers.CONNECTION, "x-forwarded-for, Upgrade");
+        from.put(new HttpString("X-Secret-Hop"), "drop me");
+        from.put(Headers.UPGRADE, "websocket");
+        from.put(new HttpString("X-Custom"), "keep me");
+
+        CAPIProxyHandler.copyHeaders(mock(HttpServerExchange.class), to, from);
+
+        assertNull(to.getFirst(new HttpString("X-Secret-Hop")), "a nominated header is hop-by-hop");
+        assertEquals("keep me", to.getFirst(new HttpString("X-Custom")));
+        assertEquals("websocket", to.getFirst(Headers.UPGRADE), "the WebSocket handshake still gets through");
+        assertEquals("keep-alive, Upgrade", to.getFirst(Headers.CONNECTION),
+                "the next hop must not be told to drop headers, e.g. the X-Forwarded-For CAPI sets");
+    }
+
+    @Test
+    void copyHeaders_connectionWithOnlyNames_isNotForwarded() {
+        HeaderMap from = new HeaderMap();
+        HeaderMap to = new HeaderMap();
+        from.put(Headers.CONNECTION, "Authorization");
+        from.put(Headers.AUTHORIZATION, "Bearer x");
+
+        CAPIProxyHandler.copyHeaders(mock(HttpServerExchange.class), to, from);
+
+        assertNull(to.getFirst(Headers.CONNECTION));
+        assertNull(to.getFirst(Headers.AUTHORIZATION), "the sender itself marked it hop-by-hop");
+    }
+
+    @Test
     void copyHeaders_emptyFrom_doesNothing() {
         HeaderMap from = new HeaderMap();
         HeaderMap to = new HeaderMap();

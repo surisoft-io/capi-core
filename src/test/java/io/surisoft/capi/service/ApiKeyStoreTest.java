@@ -65,6 +65,79 @@ class ApiKeyStoreTest {
 
     @SuppressWarnings("unchecked")
     @Test
+    void process_404_afterTheLastEntryIsDeleted_revokesTheCachedKeys() throws Exception {
+        ApiKeyStoreEntry cached = new ApiKeyStoreEntry();
+        cached.setServiceId("last-service");
+        cached.setModifyIndex(5);
+        apiKeyCache.put("last-service", cached);
+
+        HttpResponse<String> mockResponse = mock(HttpResponse.class);
+        when(mockResponse.statusCode()).thenReturn(404);
+        when(httpClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class))).thenReturn(mockResponse);
+
+        apiKeyStore.process();
+
+        assertNull(apiKeyCache.get("last-service"), "Consul's 404 means nothing is left: the keys are revoked");
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test
+    void process_errorStatus_keepsTheCachedKeys() throws Exception {
+        ApiKeyStoreEntry cached = new ApiKeyStoreEntry();
+        cached.setServiceId("svc");
+        cached.setModifyIndex(5);
+        apiKeyCache.put("svc", cached);
+
+        for (int status : new int[]{403, 500}) {
+            HttpResponse<String> mockResponse = mock(HttpResponse.class);
+            when(mockResponse.statusCode()).thenReturn(status);
+            when(httpClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class))).thenReturn(mockResponse);
+
+            apiKeyStore.process();
+
+            assertNotNull(apiKeyCache.get("svc"), status + " says nothing about the keys: keep them");
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test
+    void process_oneUnreadableEntry_doesNotStopTheOthersOrEviction() throws Exception {
+        ApiKeyStoreEntry broken = new ApiKeyStoreEntry();
+        broken.setServiceId("broken-service");
+        broken.setModifyIndex(5);
+        apiKeyCache.put("broken-service", broken);
+        ApiKeyStoreEntry removed = new ApiKeyStoreEntry();
+        removed.setServiceId("removed-service");
+        removed.setModifyIndex(5);
+        apiKeyCache.put("removed-service", removed);
+
+        ConsulKeyStoreEntry bad = new ConsulKeyStoreEntry();
+        bad.setKey(Constants.CONSUL_API_KEY_STORE_PREFIX + "broken-service");
+        bad.setModifyIndex(9);
+        bad.setValue(Base64.getEncoder().encodeToString("not json".getBytes()));
+
+        ApiKeyEntry key = new ApiKeyEntry();
+        key.setKeyHash("hash1");
+        key.setEnabled(true);
+        ConsulKeyStoreEntry good = new ConsulKeyStoreEntry();
+        good.setKey(Constants.CONSUL_API_KEY_STORE_PREFIX + "good-service");
+        good.setModifyIndex(10);
+        good.setValue(Base64.getEncoder().encodeToString(objectMapper.writeValueAsBytes(new ApiKeyEntry[]{key})));
+
+        HttpResponse<String> mockResponse = mock(HttpResponse.class);
+        when(mockResponse.statusCode()).thenReturn(200);
+        when(mockResponse.body()).thenReturn(objectMapper.writeValueAsString(new ConsulKeyStoreEntry[]{bad, good}));
+        when(httpClient.send(any(HttpRequest.class), any(HttpResponse.BodyHandler.class))).thenReturn(mockResponse);
+
+        apiKeyStore.process();
+
+        assertNotNull(apiKeyCache.get("good-service"), "entries after the bad one are still read");
+        assertNull(apiKeyCache.get("removed-service"), "eviction still runs");
+        assertEquals(5, apiKeyCache.get("broken-service").getModifyIndex(), "the bad entry keeps its last readable keys");
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test
     void process_500_response_doesNothing() throws Exception {
         HttpResponse<String> mockResponse = mock(HttpResponse.class);
         when(mockResponse.statusCode()).thenReturn(500);

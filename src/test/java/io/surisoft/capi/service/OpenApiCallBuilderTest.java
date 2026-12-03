@@ -156,4 +156,30 @@ class OpenApiCallBuilderTest {
         JsonNode parsed = objectMapper.readTree(built.getBody());
         assertEquals(3, parsed.get("ids").size());
     }
+
+    @Test
+    void dotSegmentPathValues_areRefused() {
+        for (String value : new String[]{"..", "."}) {
+            assertThrows(OpenApiCallBuilder.OpenApiCallException.class,
+                    () -> builder.build("http://backend:8080/orders-svc", "GET", "/public/{id}/details",
+                            java.util.Map.of("id", value)),
+                    "'" + value + "' would move the call to another backend path");
+        }
+    }
+
+    @Test
+    void valuesContainingDotsOrEncodedDots_stayInsideTheSegment() throws Exception {
+        assertTrue(builder.build("http://backend:8080/svc", "GET", "/files/{name}", java.util.Map.of("name", "report..v2.pdf"))
+                .getUri().getRawPath().endsWith("/files/report..v2.pdf"));
+        assertTrue(builder.build("http://backend:8080/svc", "GET", "/files/{name}", java.util.Map.of("name", "%2e%2e"))
+                .getUri().getRawPath().endsWith("/files/%252e%252e"), "a literal % is encoded, so no dot segment appears after one decode");
+        assertTrue(builder.build("http://backend:8080/svc", "GET", "/files/{name}", java.util.Map.of("name", "../admin"))
+                .getUri().getRawPath().endsWith("/files/..%2Fadmin"), "one segment, as before");
+    }
+
+    @Test
+    void dotSegmentInTheBackendBase_isRefused() {
+        assertThrows(OpenApiCallBuilder.OpenApiCallException.class,
+                () -> builder.build("http://backend:8080/svc/../other", "GET", "/x", java.util.Map.of()));
+    }
 }

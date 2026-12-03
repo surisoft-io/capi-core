@@ -82,6 +82,7 @@ public class RestGateway {
     private CorsPolicy corsPolicy = CorsPolicy.denyAll();
     private boolean corsEnabled;
     private boolean rejectDotSegments;
+    private boolean requireContextPath;
     private PathBlocklist pathBlocklist = PathBlocklist.EMPTY;
     /** Methods that may appear verbatim as a metric tag value. See {@link #metricMethod}. */
     private static final Set<String> METRIC_METHODS =
@@ -190,6 +191,18 @@ public class RestGateway {
         this.rejectDotSegments = rejectDotSegments;
     }
 
+    /**
+     * Whether a route is only reachable under the context path ({@code capi.rest.requireContextPath}).
+     *
+     * <p>Off by default, because without it {@code /orders/v1/x} reaches the same backend as
+     * {@code /api/orders/v1/x} and callers may rely on that. Either way, a call that reaches a route
+     * without the prefix is counted in {@code capi_context_path_total} ({@code action} = observed or
+     * rejected); unknown paths, scanners included, are not.
+     */
+    public void setRequireContextPath(boolean requireContextPath) {
+        this.requireContextPath = requireContextPath;
+    }
+
     /** The emergency blocklist ({@code capi.blockedPaths}). */
     public void setPathBlocklist(@Nullable PathBlocklist pathBlocklist) {
         this.pathBlocklist = pathBlocklist != null ? pathBlocklist : PathBlocklist.EMPTY;
@@ -230,6 +243,13 @@ public class RestGateway {
 
     public void setMaxRequestSize(long maxRequestSize) {
         this.maxRequestSize = maxRequestSize;
+    }
+
+    /** Off by default: {@code sub} identifies a person. Only a subject the gate verified is ever logged. */
+    private boolean accessLogSubject;
+
+    public void setAccessLogSubject(boolean accessLogSubject) {
+        this.accessLogSubject = accessLogSubject;
     }
 
     public void runProxy() {
@@ -279,12 +299,16 @@ public class RestGateway {
                         // Logstash encoder while rendering only the value into the message, so the
                         // plain-text line (ACCESS-FILE, %msg) is unchanged and dashboards can filter
                         // and aggregate on the fields instead of parsing the string.
-                        ACCESS_LOG.info("{} {} {} {}ms {}",
-                                v("http_method", ex.getRequestMethod().toString()),
-                                v("http_path", ex.getRequestPath()),
-                                v("http_status", ex.getStatusCode()),
-                                v("duration_ms", durationMs),
-                                v("client_ip", originalIp));
+                        // The five line fields keep the plain-text line as it was; the rest are
+                        // JSON-only fields (AccessLogFields explains how).
+                        ACCESS_LOG.info("{} {} {} {}ms {}", io.surisoft.capi.utils.AccessLogFields.arguments(
+                                new Object[] {
+                                        v("http_method", ex.getRequestMethod().toString()),
+                                        v("http_path", ex.getRequestPath()),
+                                        v("http_status", ex.getStatusCode()),
+                                        v("duration_ms", durationMs),
+                                        v("client_ip", originalIp)},
+                                ex, accessLogSubject));
                     }
                 } finally {
                     // MUST always proceed: proceed() drives the completion-listener chain whose
@@ -301,6 +325,20 @@ public class RestGateway {
             String restClientId = extractServiceId(requestPath);
             Map<String, RestClient> activeRoutes = restClientSnapshot.current();
             RestClient routedClient = (restClientId == null) ? null : activeRoutes.get(restClientId);
+            if (routedClient != null && contextPathConfigured() && !hasContextPath(requestPath)) {
+                // A real route reached without the context path. Unrouted from here on when the
+                // prefix is required, so CORS, OPTIONS and the final answer all treat it as unknown.
+                if (meterRegistry != null) {
+                    Counter.builder("capi_context_path_total")
+                            .tag("service", httpUtils.contextToRole(routedClient.getServiceId()))
+                            .tag("action", requireContextPath ? "rejected" : "observed")
+                            .register(meterRegistry)
+                            .increment();
+                }
+                if (requireContextPath) {
+                    routedClient = null;
+                }
+            }
 
             // Add CORS headers to all responses (not just OPTIONS)
             addCorsHeaders(exchange, effectiveCorsPolicy(routedClient));
@@ -344,16 +382,18 @@ public class RestGateway {
                 return;
             }
 
-            // Reject event-stream requests on REST gateway
-            if (isEventStream(exchange)) {
-                httpErrorHandler.sendError(exchange, 400, "Event Stream not allowed in this route, contact your System Administrator");
-                return;
-            }
-
             // Parse service ID from path: /api/serviceName/group/... (resolved above for CORS)
             RestClient restClient = routedClient;
             if (restClient == null) {
                 httpErrorHandler.sendError(exchange, 404, "The requested route was not found, please try again later on.", contextPath);
+                return;
+            }
+
+            // Reject event-stream requests on REST gateway. After the route lookup, so an unknown path
+            // is a 404 whatever its headers: answering it 400 here told a scanner nothing useful, but
+            // made unknown routes look different depending on Accept.
+            if (isEventStream(exchange)) {
+                httpErrorHandler.sendError(exchange, 400, "Event Stream not allowed in this route, contact your System Administrator");
                 return;
             }
 
@@ -487,9 +527,17 @@ public class RestGateway {
                     }
                     AccessGate.Decision decision = accessGate().authorize(restClient.getCanonicalServiceId(),
                             restClient.getSubscriptionGroup(), restClient.getOpaRego(), accessToken,
-                            exchange.getRequestMethod().toString(), requestPath);
+                            exchange.getRequestMethod().toString(), canonicalPath(requestPath),
+                            io.surisoft.capi.utils.ClientAddress.describe(exchange));
                     switch (decision.outcome()) {
-                        case ALLOWED -> exchange.putAttachment(TOKEN_VERIFIED, Boolean.TRUE);
+                        case ALLOWED -> {
+                            exchange.putAttachment(TOKEN_VERIFIED, Boolean.TRUE);
+                            // Taken from the claims the gate verified, never from the raw token.
+                            if (accessLogSubject && decision.claims() != null && decision.claims().getSubject() != null) {
+                                exchange.putAttachment(io.surisoft.capi.utils.AccessLogFields.VERIFIED_SUBJECT,
+                                        decision.claims().getSubject());
+                            }
+                        }
                         case UNAUTHENTICATED -> {
                             httpErrorHandler.sendError(exchange, 401, decision.message());
                             return;
@@ -620,16 +668,46 @@ public class RestGateway {
         return false;
     }
 
+    /** A context path other than the root, which every path would trivially start with. */
+    private boolean contextPathConfigured() {
+        return contextPath != null && !contextPath.isEmpty() && !contextPath.equals("/");
+    }
+
+    /** Whether the path starts with the context path as whole segments: {@code /api/x}, not {@code /apiZ/x}. */
+    private boolean hasContextPath(String path) {
+        if (!contextPathConfigured()) {
+            return false;
+        }
+        return path.equals(contextPath) || path.startsWith(contextPath + "/");
+    }
+
+    /**
+     * The path without the context path. A request without it is still routed (it always has been,
+     * and callers may rely on that), which is why OPA is given {@link #canonicalPath} rather than
+     * the raw path.
+     */
+    private String withoutContextPath(String path) {
+        return hasContextPath(path) ? path.substring(contextPath.length()) : path;
+    }
+
+    /**
+     * The path as if the caller had written the context path: what OPA sees, so a policy matching
+     * {@code /api/...} cannot be sidestepped by leaving {@code /api} out of the request.
+     */
+    String canonicalPath(String path) {
+        if (!contextPathConfigured() || hasContextPath(path)) {
+            return path;
+        }
+        return contextPath + path;
+    }
+
     /**
      * Extract service ID from request path.
      * Path format: /api/serviceName/group/... → /serviceName/group
      */
     private String extractServiceId(String requestPath) {
         // Strip the context path prefix (e.g., "/api")
-        String pathWithoutContext = requestPath;
-        if (contextPath != null && requestPath.startsWith(contextPath)) {
-            pathWithoutContext = requestPath.substring(contextPath.length());
-        }
+        String pathWithoutContext = withoutContextPath(requestPath);
 
         String[] parts = pathWithoutContext.split("/");
         // Need at least /serviceName/group
@@ -647,10 +725,7 @@ public class RestGateway {
      */
     private String stripToApiPath(RestClient restClient, String requestPath) {
         // Strip context path
-        String path = requestPath;
-        if (contextPath != null && path.startsWith(contextPath)) {
-            path = path.substring(contextPath.length());
-        }
+        String path = withoutContextPath(requestPath);
         // Strip the service ID as a literal prefix. This was replaceFirst, a regular expression that
         // could match later in the path or not at all, leaving the forwarded path out of step with
         // the one the security check saw (CAPI-03).
@@ -973,16 +1048,7 @@ public class RestGateway {
      * attacker-influenced unless CAPI is known to be fronted.
      */
     private String resolveClientIp(HttpServerExchange exchange) {
-        String forwardedFor = exchange.getRequestHeaders().getFirst(Headers.X_FORWARDED_FOR);
-        if (forwardedFor != null && !forwardedFor.isBlank()) {
-            int comma = forwardedFor.indexOf(',');
-            String client = (comma >= 0 ? forwardedFor.substring(0, comma) : forwardedFor).trim();
-            if (!client.isEmpty()) {
-                return client;
-            }
-        }
-        java.net.InetAddress addr = exchange.getSourceAddress().getAddress();
-        return addr != null ? addr.getHostAddress() : "unknown";
+        return io.surisoft.capi.utils.ClientAddress.clientIp(exchange);
     }
 
     // Unfinished: see the /session note in handleRequest.

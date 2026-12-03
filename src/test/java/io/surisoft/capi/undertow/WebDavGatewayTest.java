@@ -327,4 +327,95 @@ class WebDavGatewayTest {
         c.setSessionPathPrefix("/sess/");
         assertEquals("/sess/", c.getSessionPathPrefix());
     }
+
+    // ---- COPY / MOVE: the Destination passes what the request path passes ----
+
+    private static HttpServerExchange davExchange(String method, String path, String destination) {
+        HttpServerExchange exchange = new HttpServerExchange(null, new HeaderMap(), new HeaderMap(), 0);
+        exchange.setRequestMethod(new io.undertow.util.HttpString(method));
+        exchange.setRequestPath(path);
+        exchange.getRequestHeaders().put(Headers.HOST, "capi.example");
+        if (destination != null) {
+            exchange.getRequestHeaders().put(new io.undertow.util.HttpString("Destination"), destination);
+        }
+        return exchange;
+    }
+
+    /** @return the status written, or 0 when the Destination was accepted. */
+    private static int checkDestination(WebDavGateway g, HttpServerExchange exchange, WebDavClient c, boolean hostMode) throws Exception {
+        java.lang.reflect.Method m = WebDavGateway.class.getDeclaredMethod("checkDestination",
+                HttpServerExchange.class, WebDavClient.class, boolean.class);
+        m.setAccessible(true);
+        try {
+            return (boolean) m.invoke(g, exchange, c, hostMode) ? 0 : exchange.getStatusCode();
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            // endExchange() needs a connection; the status is already set by then.
+            return exchange.getStatusCode();
+        }
+    }
+
+    @Test
+    void destinationInTheSameService_isAccepted_evenBehindAPrefixStrippingProxy() throws Exception {
+        WebDavClient files = client("/files/v1", null);
+        WebDavGateway g = gateway(config("path"), files);
+        assertEquals(0, checkDestination(g, davExchange("MOVE", "/files/v1/a.txt", "https://capi.example/files/v1/b.txt"), files, false));
+        assertEquals(0, checkDestination(g, davExchange("COPY", "/files/v1/a.txt", "/files/v1/dir/b.txt"), files, false));
+        assertEquals(0, checkDestination(g, davExchange("MOVE", "/files/v1/a.txt", "https://public.example/webdav/files/v1/b.txt"), files, false),
+                "a public prefix the proxy strips from the request line is still in the header");
+    }
+
+    @Test
+    void destinationWithDotSegments_isRefused() throws Exception {
+        WebDavClient files = client("/files/v1", null);
+        WebDavGateway g = gateway(config("path"), files);
+        assertEquals(400, checkDestination(g, davExchange("MOVE", "/files/v1/a.txt", "/files/v1/../other/v1/b.txt"), files, false));
+        assertEquals(400, checkDestination(g, davExchange("MOVE", "/files/v1/a.txt", "/files/v1/%2e%2e/%2e%2e/admin"), files, false));
+        assertEquals(400, checkDestination(g, davExchange("MOVE", "/files/v1/a.txt", "/files/v1/..;/x"), files, false));
+    }
+
+    @Test
+    void destinationInAnotherService_isRefused() throws Exception {
+        WebDavClient files = client("/files/v1", null);
+        WebDavClient other = client("/other/v1", "other.example");
+        WebDavGateway g = gateway(config("both"), files, other);
+        assertEquals(403, checkDestination(g, davExchange("MOVE", "/files/v1/a.txt", "/other/v1/a.txt"), files, false));
+        assertEquals(403, checkDestination(g, davExchange("MOVE", "/a.txt", "https://capi.example/a.txt"), other, true),
+                "host mode: the Destination's host must pick the same service");
+        assertEquals(0, checkDestination(g, davExchange("MOVE", "/a.txt", "https://other.example:443/b.txt"), other, true));
+    }
+
+    @Test
+    void destinationPath_isAuthorizedToo() throws Exception {
+        WebDavClient files = client("/files/v1", null);
+        files.setRequiresSubscription(false);
+        files.setOpaRego("capi/files_policy");
+        WebDavGateway g = gatewayWithVerifier(true, true, TestJwts.token(KEY, "alice", 300));
+        // A policy scoped by path: anything under /private is refused.
+        when(opaOf(g).evaluate(any(), any(), any(), anyBoolean(), any())).thenAnswer(inv -> {
+            Map<String, Object> request = inv.getArgument(4);
+            io.surisoft.capi.schema.OpaResult result = new io.surisoft.capi.schema.OpaResult();
+            result.setResult(!String.valueOf(request.get("path")).contains("/private/"));
+            return result;
+        });
+
+        HttpServerExchange allowed = davExchange("MOVE", "/files/v1/public/a.txt", "/files/v1/public/b.txt");
+        assertEquals(0, checkDestination(g, allowed, files, false));
+        assertTrue(authorizeExchange(g, allowed, files));
+
+        HttpServerExchange sneaky = davExchange("MOVE", "/files/v1/public/a.txt", "/files/v1/private/a.txt");
+        assertEquals(0, checkDestination(g, sneaky, files, false));
+        assertFalse(authorizeExchange(g, sneaky, files), "moving an allowed file onto a protected path is refused");
+        assertEquals(403, sneaky.getStatusCode(), "refused by the policy, not by something else");
+    }
+
+    private static boolean authorizeExchange(WebDavGateway g, HttpServerExchange exchange, WebDavClient c) throws Exception {
+        java.lang.reflect.Method m = WebDavGateway.class
+                .getDeclaredMethod("authorize", HttpServerExchange.class, WebDavClient.class);
+        m.setAccessible(true);
+        try {
+            return (boolean) m.invoke(g, exchange, c);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            return false; // deny() ends the exchange, which needs a connection
+        }
+    }
 }

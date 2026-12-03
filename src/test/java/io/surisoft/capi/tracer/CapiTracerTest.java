@@ -61,6 +61,7 @@ class CapiTracerTest {
         // Common mock setup for span builder chain
         when(tracer.spanBuilder(anyString())).thenReturn(spanBuilder);
         when(spanBuilder.setSpanKind(any(SpanKind.class))).thenReturn(spanBuilder);
+        when(spanBuilder.setParent(any())).thenReturn(spanBuilder);
         when(spanBuilder.setAttribute(anyString(), anyString())).thenReturn(spanBuilder);
         when(spanBuilder.startSpan()).thenReturn(span);
         when(span.getSpanContext()).thenReturn(spanContext);
@@ -83,6 +84,64 @@ class CapiTracerTest {
     }
 
     // ---- traceRequest(exchange, RestClient) ----
+
+    @Test
+    void span_carriesTheClientChainUserAgentAndSizes_likeTheAccessLog() {
+        when(httpUtils.contextToRole("/my-service/v1")).thenReturn("my-service:v1");
+        HttpServerExchange exchange = createExchange("POST", "/my-service/v1/items");
+        exchange.getRequestHeaders().add(new HttpString("X-Forwarded-For"), "203.0.113.7, 198.51.100.2");
+        exchange.getRequestHeaders().add(new HttpString("X-Forwarded-For"), "192.0.2.1");
+        exchange.getRequestHeaders().put(new HttpString("User-Agent"), "okhttp/4.11.0");
+        exchange.getRequestHeaders().put(new HttpString("Content-Length"), "42");
+        RestClient restClient = new RestClient();
+        restClient.setServiceId("/my-service/v1");
+
+        capiTracer.traceRequest(exchange, restClient);
+
+        verify(span).setAttribute(CapiTracer.CLIENT_ADDRESS, "203.0.113.7");
+        verify(span, never()).setAttribute(eq(CapiTracer.NETWORK_PEER_ADDRESS), any());   // mocked connection: no address
+        verify(span).setAttribute(CapiTracer.ORIGINAL_IP, "203.0.113.7");
+        verify(span).setAttribute(CapiTracer.FORWARDED_FOR, java.util.List.of("203.0.113.7", "198.51.100.2", "192.0.2.1"));
+        verify(span).setAttribute(CapiTracer.USER_AGENT_ORIGINAL, "okhttp/4.11.0");
+        verify(span).setAttribute(CapiTracer.HTTP_REQUEST_BODY_SIZE, 42L);
+    }
+
+    @Test
+    void span_withoutForwardedFor_theClientIsThePeer_andNoChainIsInvented() {
+        HttpServerExchange exchange = createExchange("GET", "/ws");
+
+        capiTracer.traceRequest(exchange, "ws-service:v1");
+
+        verify(span).setAttribute(eq(CapiTracer.CLIENT_ADDRESS), anyString());
+        verify(span, never()).setAttribute(eq(CapiTracer.FORWARDED_FOR), any());
+        verify(span, never()).setAttribute(eq(CapiTracer.USER_AGENT_ORIGINAL), any());
+        verify(span, never()).setAttribute(eq(CapiTracer.HTTP_REQUEST_BODY_SIZE), any());
+    }
+
+    @Test
+    void withoutARealSpan_aCallersTraceparentPassesThroughUntouched() {
+        when(httpUtils.contextToRole("/my-service/v1")).thenReturn("my-service:v1");
+        HttpServerExchange exchange = createExchange("GET", "/my-service/v1/items");
+        String callers = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        exchange.getRequestHeaders().put(new HttpString("traceparent"), callers);
+        RestClient restClient = new RestClient();
+        restClient.setServiceId("/my-service/v1");
+
+        capiTracer.traceRequest(exchange, restClient);   // the mocked span context is not valid
+
+        assertEquals(callers, exchange.getRequestHeaders().getFirst("traceparent"));
+    }
+
+    @Test
+    void endSpan_recordsTheResponseSize() {
+        HttpServerExchange exchange = createExchange("GET", "/x");
+        ExchangeCompletionListener.NextListener nextListener = mock(ExchangeCompletionListener.NextListener.class);
+
+        capiTracer.endSpan(exchange, span, "svc:v1", System.currentTimeMillis(), nextListener);
+
+        verify(span).setAttribute(CapiTracer.HTTP_RESPONSE_BODY_SIZE, 0L);
+        verify(nextListener).proceed();
+    }
 
     @Test
     void traceRequest_withRestClient_createsSpanAndDecoratesIt() throws Exception {
@@ -190,7 +249,7 @@ class CapiTracerTest {
 
         capiTracer.traceRequest(exchange, restClient);
 
-        verify(span).setAttribute("capi.incoming.request.original.ip", "192.168.1.100");
+        verify(span).setAttribute(CapiTracer.ORIGINAL_IP, "192.168.1.100");
     }
 
     @Test
@@ -268,7 +327,7 @@ class CapiTracerTest {
         capiTracer.traceRequest(exchange, "grpc-svc");
 
         verify(span).setAttribute("capi.incoming.request.content.type", "application/grpc");
-        verify(span).setAttribute("capi.incoming.request.original.ip", "10.0.0.50");
+        verify(span).setAttribute(CapiTracer.ORIGINAL_IP, "10.0.0.50");
     }
 
     @Test

@@ -23,9 +23,14 @@ empty object `{}` (OpenAPI's "authentication optional"), makes it anonymous. A p
 does not declare is refused with `400`. A service whose declared spec is not loaded is refused with
 `503` rather than treated as having no spec.
 
+The same table decides an MCP tool promoted from OpenAPI (`mcp-from-openapi`): since 2.25.8 a tool is
+authorized like its operation on REST, and `tools/list` hides the tools a caller may not call. See
+[MCP Gateway](mcp-gateway.md).
+
 ### 2. Is this caller allowed?
 
-1. A token must be present and verify — signature and expiry, against `oauth2.keys`. Otherwise **`401`**.
+1. A token must be present and verify — signature and expiry, against `oauth2.keys`, plus `iss` and
+   `aud` when `oauth2.issuers` / `oauth2.audiences` are set. Otherwise **`401`**.
 2. **Every rule the service declares must pass**:
    - `subscription-group` — the token's **`subscriptions` claim** must contain the group. Realm roles
      (`realm_access.roles`) are not consulted.
@@ -61,19 +66,25 @@ capi:
     keys:
       - http://keycloak:8080/realms/capi/protocol/openid-connect/certs
       - http://auth0.example.com/.well-known/jwks.json
+    keysRefreshInterval: 300000   # ms; 0 = fetch once at startup
+    issuers: []                   # optional, e.g. [http://keycloak:8080/realms/capi]
+    audiences: []                 # optional, e.g. [capi]
 ```
 
 | Field | Description |
 |-------|-------------|
 | `enabled` | Enable OAuth2 token validation globally. |
 | `cookieName` | Optional. When set, CAPI also looks for the token in a cookie with this name (useful for browser-based clients). |
-| `keys` | List of JWKS (JSON Web Key Set) endpoints. CAPI fetches public keys from each endpoint at startup and uses them to verify JWT signatures. Multiple providers are supported. |
+| `keys` | List of JWKS (JSON Web Key Set) endpoints. CAPI fetches the public keys from each endpoint at startup and uses them to verify JWT signatures. Multiple providers are supported. |
+| `keysRefreshInterval` | How often (ms, default `300000`) the keys are re-fetched in the background, so a key the provider rotates in is accepted and a key it removes stops being trusted, without a restart. A token naming a key id CAPI does not hold triggers an early refresh (at most every 30 s per endpoint); that token is refused and the next is accepted, as verification never waits on the provider. A failed fetch keeps the current keys, and an endpoint that was down at startup is picked up once it answers. `0` restores the old behaviour: fetched once, until a restart. |
+| `issuers` | Optional. Accepted `iss` values; a token with another issuer, or none, is refused. Empty accepts any issuer whose key is in `keys`. |
+| `audiences` | Optional. A token's `aud` must hold at least one of these. This refuses ID tokens and tokens issued to other clients, which otherwise verify like any access token from the same realm. With Keycloak, add an audience mapper for CAPI's client first, or every token is refused. |
 
 ### How It Works
 
 1. Client sends a request with `Authorization: Bearer <token>` header
 2. CAPI validates the JWT signature against the configured JWKS endpoints
-3. CAPI checks token expiration
+3. CAPI checks token expiration, and `iss` / `aud` when configured
 4. If missing or invalid, CAPI returns `401 Unauthorized`
 5. If valid, the service's `subscription-group` and `opa-rego` are checked; a refusal is `403 Forbidden`
 
@@ -183,7 +194,12 @@ consulted, so every claim here comes from a token CAPI accepted.
     },
     "service": "order-service:v1",
     "method": "GET",
-    "path": "/api/order-service/v1/orders/123"
+    "path": "/api/order-service/v1/orders/123",
+    "client": {
+      "ip": "203.0.113.7",
+      "peer": "10.0.0.5",
+      "forwarded_for": ["203.0.113.7", "198.51.100.2"]
+    }
   }
 }
 ```
@@ -191,11 +207,79 @@ consulted, so every claim here comes from a token CAPI accepted.
 - `token`: the token's claims. The same claims also appear at the top level (`input.azp`), which is
   what policies written before 2.25.6 read; both forms keep working.
 - `service`: the service the call is for, as `name:group`.
-- `method` and `path`: the HTTP method and the request path, on REST and WebDAV calls. They are
-  written after the claims, so a token carrying a `method`, `path` or `service` claim cannot stand in
-  for them.
+- `method` and `path`: the HTTP method and the request path, on REST and WebDAV calls and on MCP calls
+  to a tool promoted from OpenAPI. On REST, `path` always starts with the `rest.contextPath` (`/api`),
+  even when the caller left it out, so a rule matching `/api/...` cannot be sidestepped. An MCP
+  promoted tool is presented as the REST call it maps to: the operation's method and
+  `/api/<service>/<group>/<path with its parameters filled in>`, so a policy written for the REST
+  route decides the tool the same way. On a WebDAV `COPY` or `MOVE` the policy is asked twice, once
+  with the `Destination` path. Other MCP calls, gRPC and WebSocket carry no `method` or `path`: write
+  those rules as allow-lists (`allow if input.method == "GET"`), which refuse when the field is absent,
+  rather than deny-lists, which would allow. They are written after the claims, so a token carrying a
+  `method`, `path` or `service` claim cannot stand in for them.
+- `client`: where the request came from, on every listener. `forwarded_for` is the `X-Forwarded-For`
+  chain as received, oldest hop first (always a list); `peer` is the address of the connection CAPI
+  accepted; `ip` is the leftmost `forwarded_for` entry, or `peer` when there is none. Like `method`
+  and `path`, it is written after the claims.
 
 Before 2.25.6 only `service` and the top-level claims were sent, despite what this page said.
+
+### Blocking client addresses
+
+`input.client` lets a policy refuse addresses:
+
+```rego
+package capi.order_policy
+
+import rego.v1
+
+# Your own proxies and load balancers: the hops that are not the client.
+trusted_proxies := {"10.20.0.0/16"}
+blocked := {"203.0.113.0/24", "198.51.100.23/32"}
+
+# Every hop, oldest first, ending with the connection CAPI accepted.
+hops := array.concat(input.client.forwarded_for, [input.client.peer])
+
+is_trusted(ip) if {
+    some cidr in trusted_proxies
+    net.cidr_contains(cidr, ip)
+}
+
+untrusted := {i | some i, ip in hops; not is_trusted(ip)}
+
+# The rightmost hop your infrastructure did not write: the address that opened the connection
+# to your first proxy. Every hop trusted means an internal caller.
+client_ip := hops[max(untrusted)] if count(untrusted) > 0
+else := hops[0]
+
+is_blocked if {
+    some cidr in blocked
+    net.cidr_contains(cidr, client_ip)
+}
+
+default allow := false
+
+allow if {
+    not is_blocked
+    # ... the service's other rules
+}
+```
+
+Two limits apply:
+
+- **Only calls that reach OPA are checked.** A service without `opa-rego`, an anonymous operation,
+  and a request refused before OPA (no token, invalid token, not subscribed) never meets the policy.
+  To block an address for everything, block it at the edge in front of CAPI.
+- **`input.client.ip` is not proof of origin.** It is the leftmost `X-Forwarded-For` entry. Behind
+  a proxy that overwrites the header it is the real client; behind one that appends to it, the
+  caller chooses it. That is why the example walks the chain from the right, skipping your own
+  proxies: a caller can add entries on the left, but not remove the one your first proxy writes. A
+  direct connection to CAPI from an untrusted address ends the walk at `peer`, so a forged header is
+  ignored. It cannot tell a caller apart from your proxy when both reach CAPI through a load balancer
+  that replaces the source address; restrict who can reach that load balancer instead.
+
+The example compiles to Wasm as is: `net.cidr_contains`, `array.concat` and `max` are built into the
+OPA Wasm runtime.
 
 ### Example Rego Policy
 
@@ -323,6 +407,23 @@ capi:
 > OpenAPI operation gate. A backend that decodes `%2F` will see a different path from the one CAPI
 > validated. Tomcat and Spring reject encoded slashes by default; if yours does not, treat this as an
 > open item.
+
+### The context path
+
+`/api` (`rest.contextPath`) is optional by default: `/orders/v1/x` reaches the same backend as
+`/api/orders/v1/x`. OPA always receives the `/api/...` form, so a policy cannot be sidestepped by
+leaving it out, but a rule in front of CAPI (an NGINX `location`, a WAF rule) or a dashboard that
+matches `/api/...` does not see the shorter form.
+
+```yaml
+capi:
+  rest:
+    requireContextPath: false   # true = the unprefixed form is a 404, like an unknown route
+```
+
+Calls that reach a route without the prefix are counted in
+`capi_context_path_total{service,action="observed"}`; unknown paths, scanners included, are not.
+When that stays at zero, set `requireContextPath: true`.
 
 ## Emergency path blocklist
 

@@ -190,6 +190,18 @@ curl -s -X PUT http://localhost:8500/v1/agent/service/register \
 `PUT`, `DELETE`, `POST`, `MKCOL`, `COPY`, `MOVE`, `LOCK`, `UNLOCK`, `PROPPATCH` and `PATCH` are refused
 with `403`; reads pass through.
 
+### `COPY` and `MOVE` destinations
+
+The `Destination` header names a second path that the request writes to, so since 2.25.8 it gets the
+same checks as the request path. A `Destination` with a dot segment (`..`, `.`, encoded or not) is
+refused with `400`. One outside the service (a different `/{service}/{group}` in path mode, or a host
+naming another service in host mode) is refused with `403`. When the service is governed, the
+authorization gate runs a second time with the destination path, so a policy scoped by path decides
+both ends: moving an allowed file onto a protected path is refused. In path mode the service's
+`/{service}/{group}` segments are located inside the header, so a public prefix that a proxy in front
+of CAPI strips from the request line, but not from the header, does not cause a refusal. The header
+itself is still forwarded unchanged.
+
 ### Multiple instances
 
 Register each instance separately, same `Name` and `group`, different `ID`:

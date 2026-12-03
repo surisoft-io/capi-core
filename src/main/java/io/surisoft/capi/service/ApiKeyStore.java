@@ -48,18 +48,22 @@ public class ApiKeyStore {
     private void syncApiKeys() {
         try {
             HttpResponse<String> response = httpClient.send(buildHttpRequest(), HttpResponse.BodyHandlers.ofString());
+            ConsulKeyStoreEntry[] entries;
             if (response.statusCode() == 404) {
+                // Consul answers 404 when nothing is left under the prefix: deleting the last entry
+                // is a revocation like any other, so every cached key goes. Returning here instead
+                // kept those keys valid until a restart.
                 log.debug("No API key entries found in Consul KV");
-                return;
-            }
-            if (response.statusCode() != 200) {
+                entries = new ConsulKeyStoreEntry[0];
+            } else if (response.statusCode() == 200) {
+                entries = objectMapper.readValue(response.body(), ConsulKeyStoreEntry[].class);
+            } else {
+                // Not an answer about the keys (Consul down, ACL refused): keep what is cached.
                 log.error("Error fetching API keys from Consul KV, status code: {}", response.statusCode());
                 return;
             }
 
-            ConsulKeyStoreEntry[] entries = objectMapper.readValue(response.body(), ConsulKeyStoreEntry[].class);
             Set<String> remoteServiceIds = new HashSet<>();
-
             for (ConsulKeyStoreEntry entry : entries) {
                 String key = entry.getKey();
                 if (key == null || !key.startsWith(Constants.CONSUL_API_KEY_STORE_PREFIX)) {
@@ -71,29 +75,14 @@ public class ApiKeyStore {
                 }
                 String serviceId = key.substring(Constants.CONSUL_API_KEY_STORE_PREFIX.length());
                 remoteServiceIds.add(serviceId);
-
-                ApiKeyStoreEntry cached = apiKeyCache.get(serviceId);
-                if (cached != null && cached.getModifyIndex() == entry.getModifyIndex()) {
-                    log.debug("API keys for service {} unchanged (ModifyIndex={})", serviceId, entry.getModifyIndex());
-                    continue;
+                try {
+                    syncEntry(serviceId, entry);
+                } catch (Exception e) {
+                    // One unreadable entry must not stop the others, nor the eviction below. This
+                    // service keeps its last readable keys until the entry is fixed.
+                    log.error("Unreadable API key entry for service {}, keeping its previous keys: {}",
+                            serviceId, e.getMessage());
                 }
-
-                log.info("Updating API keys for service {}", serviceId);
-                String decodedValue = new String(Base64.getDecoder().decode(entry.getValue()));
-                ApiKeyEntry[] apiKeys = objectMapper.readValue(decodedValue, ApiKeyEntry[].class);
-
-                Map<String, ApiKeyEntry> keysByHash = new ConcurrentHashMap<>();
-                for (ApiKeyEntry apiKey : apiKeys) {
-                    if (apiKey.getKeyHash() != null) {
-                        keysByHash.put(apiKey.getKeyHash(), apiKey);
-                    }
-                }
-
-                ApiKeyStoreEntry storeEntry = new ApiKeyStoreEntry();
-                storeEntry.setServiceId(serviceId);
-                storeEntry.setModifyIndex(entry.getModifyIndex());
-                storeEntry.setKeysByHash(keysByHash);
-                apiKeyCache.put(serviceId, storeEntry);
             }
 
             // Evict cached entries for services no longer in Consul
@@ -106,6 +95,31 @@ public class ApiKeyStore {
         } catch (Exception e) {
             log.error("Error syncing API key store: {}", e.getMessage(), e);
         }
+    }
+
+    private void syncEntry(String serviceId, ConsulKeyStoreEntry entry) throws java.io.IOException {
+        ApiKeyStoreEntry cached = apiKeyCache.get(serviceId);
+        if (cached != null && cached.getModifyIndex() == entry.getModifyIndex()) {
+            log.debug("API keys for service {} unchanged (ModifyIndex={})", serviceId, entry.getModifyIndex());
+            return;
+        }
+
+        log.info("Updating API keys for service {}", serviceId);
+        String decodedValue = new String(Base64.getDecoder().decode(entry.getValue()));
+        ApiKeyEntry[] apiKeys = objectMapper.readValue(decodedValue, ApiKeyEntry[].class);
+
+        Map<String, ApiKeyEntry> keysByHash = new ConcurrentHashMap<>();
+        for (ApiKeyEntry apiKey : apiKeys) {
+            if (apiKey.getKeyHash() != null) {
+                keysByHash.put(apiKey.getKeyHash(), apiKey);
+            }
+        }
+
+        ApiKeyStoreEntry storeEntry = new ApiKeyStoreEntry();
+        storeEntry.setServiceId(serviceId);
+        storeEntry.setModifyIndex(entry.getModifyIndex());
+        storeEntry.setKeysByHash(keysByHash);
+        apiKeyCache.put(serviceId, storeEntry);
     }
 
     private HttpRequest buildHttpRequest() {

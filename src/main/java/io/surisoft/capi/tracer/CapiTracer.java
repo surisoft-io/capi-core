@@ -2,25 +2,34 @@ package io.surisoft.capi.tracer;
 
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.SignedJWT;
+import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.SpanKind;
 import io.opentelemetry.api.trace.StatusCode;
 import io.opentelemetry.api.trace.Tracer;
+import io.opentelemetry.api.trace.propagation.W3CTraceContextPropagator;
+import io.opentelemetry.context.Context;
+import io.opentelemetry.context.propagation.TextMapGetter;
 import io.surisoft.capi.schema.RestClient;
 import io.surisoft.capi.schema.Service;
 import io.surisoft.capi.undertow.CAPILoadBalancerProxyClient;
+import io.surisoft.capi.utils.AccessLogFields;
+import io.surisoft.capi.utils.ClientAddress;
 import io.surisoft.capi.utils.Constants;
 import io.surisoft.capi.utils.HttpUtils;
 import io.undertow.server.ExchangeCompletionListener;
 import io.undertow.server.HttpServerExchange;
 import io.undertow.util.AttachmentKey;
+import io.undertow.util.HeaderMap;
 import io.undertow.util.HeaderValues;
+import io.undertow.util.HttpString;
 import org.cache2k.Cache;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.Calendar;
 import java.util.Date;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -57,7 +66,12 @@ public class CapiTracer {
         String serviceId = httpUtils.contextToRole(restClient.getServiceId());
         String spanName = serviceId + ":" + method;
 
+        // A caller that already traces keeps one trace across CAPI: its traceparent is CAPI's parent.
+        Context parent = W3CTraceContextPropagator.getInstance()
+                .extract(Context.root(), exchange.getRequestHeaders(), HEADER_GETTER);
+
         Span span = tracer.spanBuilder(spanName)
+                .setParent(parent)
                 .setSpanKind(SpanKind.SERVER)
                 .setAttribute("http.method", exchange.getRequestMethod().toString())
                 .setAttribute("http.url", exchange.getRequestPath())
@@ -73,11 +87,51 @@ public class CapiTracer {
 
         exchange.putAttachment(SPAN, span);
 
+        propagateToBackend(exchange, span);
+
         decorateWithCapi(exchange, span, restClient);
 
         final long proxyStartTime = System.currentTimeMillis();
         exchange.addExchangeCompleteListener((ex, nextListener) -> endSpan(ex, span, serviceId, proxyStartTime, nextListener));
     }
+
+    /** Reads W3C trace-context headers from the request CAPI received. */
+    static final TextMapGetter<HeaderMap> HEADER_GETTER = new TextMapGetter<>() {
+        @Override
+        public Iterable<String> keys(HeaderMap headers) {
+            List<String> names = new java.util.ArrayList<>();
+            headers.getHeaderNames().forEach(name -> names.add(name.toString()));
+            return names;
+        }
+
+        @Override
+        public String get(HeaderMap headers, String key) {
+            return headers == null ? null : headers.getFirst(key);
+        }
+    };
+
+    /**
+     * Sends the backend CAPI's span as its parent, in {@code traceparent} (and {@code tracestate}),
+     * so the backend can log the same trace id as CAPI's access log and join the trace.
+     *
+     * <p>The request headers are what the proxy forwards, so writing them here is enough. Any
+     * {@code traceparent} the caller sent is replaced: it is already CAPI's parent. Nothing changes
+     * when the span is not a real one (no tracer exporting), so a caller's header still passes
+     * through untouched then, as before.
+     */
+    static void propagateToBackend(HttpServerExchange exchange, Span span) {
+        if (!span.getSpanContext().isValid()) {
+            return;
+        }
+        HeaderMap headers = exchange.getRequestHeaders();
+        headers.remove(TRACEPARENT);
+        headers.remove(TRACESTATE);
+        W3CTraceContextPropagator.getInstance().inject(Context.root().with(span), headers,
+                (carrier, key, value) -> carrier.put(HttpString.tryFromString(key), value));
+    }
+
+    private static final HttpString TRACEPARENT = HttpString.tryFromString("traceparent");
+    private static final HttpString TRACESTATE = HttpString.tryFromString("tracestate");
 
     public void setTraceSubject(boolean traceSubject) {
         this.traceSubject = traceSubject;
@@ -156,6 +210,7 @@ public class CapiTracer {
             span.setAttribute("capi.client.response.time", Long.toString(clientResponseTime));
             span.setAttribute("http.status_code", exchange.getStatusCode());
             span.setAttribute("capi.client.response.code", Integer.toString(exchange.getStatusCode()));
+            span.setAttribute(HTTP_RESPONSE_BODY_SIZE, exchange.getResponseBytesSent());
 
             String selectedHost = CAPILoadBalancerProxyClient.getSelectedHost(exchange);
             if (selectedHost != null) {
@@ -177,6 +232,41 @@ public class CapiTracer {
             } finally {
                 nextListener.proceed();
             }
+        }
+    }
+
+    static final AttributeKey<String> CLIENT_ADDRESS = AttributeKey.stringKey("client.address");
+    static final AttributeKey<String> NETWORK_PEER_ADDRESS = AttributeKey.stringKey("network.peer.address");
+    static final AttributeKey<String> USER_AGENT_ORIGINAL = AttributeKey.stringKey("user_agent.original");
+    static final AttributeKey<Long> HTTP_REQUEST_BODY_SIZE = AttributeKey.longKey("http.request.body.size");
+    static final AttributeKey<Long> HTTP_RESPONSE_BODY_SIZE = AttributeKey.longKey("http.response.body.size");
+    static final AttributeKey<List<String>> FORWARDED_FOR = AttributeKey.stringArrayKey("capi.incoming.request.forwarded_for");
+    static final AttributeKey<String> ORIGINAL_IP = AttributeKey.stringKey("capi.incoming.request.original.ip");
+
+    /**
+     * Where the request came from and what sent it, with the same values as the access log
+     * ({@link AccessLogFields}, {@link ClientAddress}). OpenTelemetry semantic-convention names where
+     * one exists. {@code capi.incoming.request.original.ip} is kept for existing dashboards; it is now
+     * the leftmost chain entry, where it used to be the whole first header line.
+     */
+    private void decorateWithClient(HttpServerExchange exchange, Span span) {
+        span.setAttribute(CLIENT_ADDRESS, ClientAddress.clientIp(exchange));
+        String peer = ClientAddress.peer(exchange);
+        if (!ClientAddress.UNKNOWN.equals(peer)) {
+            span.setAttribute(NETWORK_PEER_ADDRESS, peer);
+        }
+        List<String> chain = ClientAddress.forwardedFor(exchange.getRequestHeaders());
+        if (!chain.isEmpty()) {
+            span.setAttribute(ORIGINAL_IP, chain.get(0));
+            span.setAttribute(FORWARDED_FOR, chain);
+        }
+        String userAgent = AccessLogFields.userAgent(exchange);
+        if (userAgent != null) {
+            span.setAttribute(USER_AGENT_ORIGINAL, userAgent);
+        }
+        long requestBytes = exchange.getRequestContentLength();
+        if (requestBytes >= 0) {
+            span.setAttribute(HTTP_REQUEST_BODY_SIZE, requestBytes);
         }
     }
 
@@ -214,10 +304,7 @@ public class CapiTracer {
                 span.setAttribute("capi.incoming.request.content.type", contentType.getFirst());
             }
 
-            if (exchange.getRequestHeaders().contains("X-Forwarded-For")) {
-                span.setAttribute("capi.incoming.request.original.ip",
-                        exchange.getRequestHeaders().get("X-Forwarded-For").getFirst());
-            }
+            decorateWithClient(exchange, span);
         } catch (Exception e) {
             log.trace("Error decorating span: {}", e.getMessage());
         }
@@ -258,11 +345,7 @@ public class CapiTracer {
                 span.setAttribute("capi.incoming.request.content.type", contentType.getFirst());
             }
 
-            // Original IP
-            if (exchange.getRequestHeaders().contains("X-Forwarded-For")) {
-                span.setAttribute("capi.incoming.request.original.ip",
-                        exchange.getRequestHeaders().get("X-Forwarded-For").getFirst());
-            }
+            decorateWithClient(exchange, span);
 
             // Extra service metadata
             String serviceKey = restClient.getCanonicalServiceId();

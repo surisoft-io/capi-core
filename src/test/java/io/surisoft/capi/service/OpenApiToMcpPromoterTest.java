@@ -17,9 +17,13 @@ import io.swagger.v3.oas.models.media.ObjectSchema;
 import io.swagger.v3.oas.models.media.StringSchema;
 import io.swagger.v3.oas.models.parameters.Parameter;
 import io.swagger.v3.oas.models.parameters.RequestBody;
+import io.swagger.v3.oas.models.security.SecurityRequirement;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Map;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -312,5 +316,36 @@ class OpenApiToMcpPromoterTest {
         assertEquals("Search query (min 2 characters)", q.get("description").asText());
 
         assertEquals("q", schema.get("required").get(0).asText());
+    }
+
+    @Test
+    void eachTool_carriesItsOperationsSecurity_likeRestDecidesIt() {
+        OpenAPI api = new OpenAPI();
+        api.setSecurity(List.of(new SecurityRequirement().addList("bearer")));
+        Paths paths = new Paths();
+
+        Operation inherits = new Operation();
+        inherits.setOperationId("inheritsGlobal");
+        Operation anonymous = new Operation();
+        anonymous.setOperationId("explicitlyAnonymous");
+        anonymous.setSecurity(List.of());
+        Operation optional = new Operation();
+        optional.setOperationId("authOptional");
+        optional.setSecurity(List.of(new SecurityRequirement()));
+
+        PathItem a = new PathItem();
+        a.setGet(inherits);
+        a.setDelete(anonymous);
+        paths.addPathItem("/orders", a);
+        PathItem b = new PathItem();
+        b.setGet(optional);
+        paths.addPathItem("/status", b);
+        api.setPaths(paths);
+
+        Map<String, McpTool> byName = promoter.promote(service("orders", api, "true")).stream()
+                .collect(Collectors.toMap(McpTool::getName, Function.identity()));
+        assertTrue(byName.get("inheritsGlobal").isOperationSecured(), "no own security: the global one applies");
+        assertFalse(byName.get("explicitlyAnonymous").isOperationSecured(), "security: [] means anonymous");
+        assertFalse(byName.get("authOptional").isOperationSecured(), "an empty requirement means optional");
     }
 }

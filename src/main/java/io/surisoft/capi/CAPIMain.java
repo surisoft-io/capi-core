@@ -415,8 +415,11 @@ public class CAPIMain {
             );
             gateway.setCorsEnabled(capiConfiguration.isCorsEnabled());
             gateway.setRejectDotSegments(capiConfiguration.getRest().isRejectDotSegments());
+            gateway.setRequireContextPath(capiConfiguration.getRest().isRequireContextPath());
             gateway.setPathBlocklist(pathBlocklist);
             gateway.setMaxRequestSize(capiConfiguration.getRest().getMaxRequestSize());
+            gateway.setAccessLogSubject(capiConfiguration.getAccessLogs() != null
+                    && capiConfiguration.getAccessLogs().isLogSubject());
             gateway.setCorsPolicy(new CorsPolicy(capiConfiguration.getAllowedOrigins()));
             if (startup.getOpaWasmService() != null) gateway.setOpaWasmService(startup.getOpaWasmService());
             if (startup.getThrottleProcessor() != null) gateway.setThrottleProcessor(startup.getThrottleProcessor());
@@ -472,6 +475,8 @@ public class CAPIMain {
             websocketGateway.setPathBlocklist(pathBlocklist);
             websocketGateway.setHttpUtils(startup.getHttpUtils());
             websocketGateway.setOpaWasmService(startup.getOpaWasmService());
+            websocketGateway.setAccessLogSubject(capiConfiguration.getAccessLogs() != null
+                    && capiConfiguration.getAccessLogs().isLogSubject());
             websocketGateway.runProxy();
         }
         return websocketGateway;

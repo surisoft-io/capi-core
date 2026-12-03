@@ -27,6 +27,9 @@ capi:
     port: 8380
     listeningAddress: 0.0.0.0
     contextPath: /api
+    # true = only route under contextPath (/orders/v1/x becomes a 404 instead of an alias of
+    # /api/orders/v1/x). Watch capi_context_path_total{action="observed"} first.
+    requireContextPath: false
     connectionRequestTimeout: 5000
     requestTimeout: 5000
     responseTimeout: 120000
@@ -40,6 +43,9 @@ capi:
     listeningAddress: 0.0.0.0
     contextPath: /capi/*
     ioThreads: 8
+    # Refuse upgrades from an Origin outside the CORS allowlist (cross-site WebSocket hijacking).
+    # Off by default; watch capi_websocket_origin_total{action="observed"} before turning it on.
+    enforceOriginCheck: false
 
   grpc:
     enabled: false
@@ -75,6 +81,13 @@ capi:
     enabled: false
     endpoint: http://consul:8500
     token: ""
+
+  # Admin listener (adminPort). protected: true requires a token whose subscriptions hold `group`
+  # on every admin endpoint, /info/metrics included, so point the Prometheus scrape annotations
+  # below at a scraper that can authenticate before enabling it.
+  admin:
+    protected: false
+    group: ""
 
   oauth2:
     enabled: false

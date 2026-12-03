@@ -58,6 +58,23 @@ class OpaWasmInputTest {
     }
 
     @Test
+    void client_isPresent_andCannotBeForgedByAClaim() throws Exception {
+        Map<String, Object> client = new LinkedHashMap<>();
+        client.put("ip", "203.0.113.7");
+        client.put("peer", "10.0.0.5");
+        client.put("forwarded_for", java.util.List.of("203.0.113.7"));
+        Map<String, Object> request = new LinkedHashMap<>();
+        request.put("client", client);
+
+        Map<String, Object> input = input(token("{\"sub\":\"u1\",\"client\":{\"ip\":\"192.0.2.99\"}}"), request);
+
+        Map<?, ?> seen = (Map<?, ?>) input.get("client");
+        assertEquals("203.0.113.7", seen.get("ip"));
+        assertEquals("10.0.0.5", seen.get("peer"));
+        assertEquals(java.util.List.of("203.0.113.7"), seen.get("forwarded_for"));
+    }
+
+    @Test
     void withoutRequestContext_noMethodOrPathIsInvented() throws Exception {
         Map<String, Object> input = input(token("{\"sub\":\"u1\"}"), null);
         assertFalse(input.containsKey("method"));

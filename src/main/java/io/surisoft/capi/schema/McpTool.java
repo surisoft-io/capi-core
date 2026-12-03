@@ -17,6 +17,12 @@ public class McpTool {
     private boolean mcpServer;
     private String httpMethod;
     private String httpPathTemplate;
+    /**
+     * For a tool promoted from an OpenAPI operation: whether that operation requires security
+     * (its own {@code security}, else the spec's global one). Lets the MCP gateway apply the same
+     * per-operation rule as REST when the service is {@code secured: false}.
+     */
+    private boolean operationSecured;
 
     public String getName() {
         return name;
@@ -108,5 +114,13 @@ public class McpTool {
 
     public void setOutputSchema(String outputSchema) {
         this.outputSchema = outputSchema;
+    }
+
+    public boolean isOperationSecured() {
+        return operationSecured;
+    }
+
+    public void setOperationSecured(boolean operationSecured) {
+        this.operationSecured = operationSecured;
     }
 }

@@ -216,6 +216,8 @@
     <div class="row">
       <button id="runInfo">Node info</button>
       <button class="primary" id="run">List routes</button>
+      <button id="runWs">WebSocket / SSE routes</button>
+      <button id="runDav">WebDAV routes</button>
       <button id="runInvalid">Invalid services</button>
       <button id="runTrust">Truststore</button>
     </div>
@@ -373,6 +375,8 @@ function renderChips() {
   }));
   $("run").disabled = nodes.length === 0;
   $("runInvalid").disabled = nodes.length === 0;
+  $("runWs").disabled = nodes.length === 0;
+  $("runDav").disabled = nodes.length === 0;
   $("runTrust").disabled = nodes.length === 0;
   $("runInfo").disabled = nodes.length === 0;
   renderVia();
@@ -549,6 +553,46 @@ const VIEWS = {
     missingTitle: "Missing on:",
     empty: "No routes match.",
   },
+  // WebSocket and SSE share one listener and one route table, so one view lists both.
+  // /info/wsroutes answers a map keyed by route id; the view needs a list.
+  ws: {
+    path: "/info/wsroutes",
+    button: "WebSocket / SSE routes",
+    title: "WebSocket / SSE routes",
+    noun: ["route", "routes"],
+    headers: ["Route", "Endpoints · access", "Aligned"],
+    extract: body => Object.entries(body || {}).map(([id, c]) => ({ id, ...c })),
+    key: item => item.id,
+    // Compared across nodes: backends plus the access rules, so a node with different rules shows up.
+    value: item => [(item.mappingList || []).map(m => `${m.hostname}:${m.port}`).sort().join(", "),
+                    accessRules(item.requiresSubscription, item.subscriptionRole, item.opaRego)].join("  ·  "),
+    detail: item => [item.canonicalServiceId && "service: " + item.canonicalServiceId,
+                     item.path && "path: " + item.path,
+                     item.rootContext && "backend root: " + item.rootContext].filter(Boolean).join("\n"),
+    nodesLabel: (present, total, r) => `${r.agreeing}/${total}`,
+    nodesClass: r => r.missing ? "bad" : (r.differs ? "warn" : "ok"),
+    missingTitle: "Missing on:",
+    empty: "No WebSocket or SSE routes.",
+  },
+  // /info/webdavroutes answers { enabled, port, routing, count, routes: [...], refusedMultiInstance }.
+  webdav: {
+    path: "/info/webdavroutes",
+    button: "WebDAV routes",
+    title: "WebDAV routes",
+    noun: ["route", "routes"],
+    headers: ["Route", "URL · endpoints · access", "Aligned"],
+    extract: body => (body && Array.isArray(body.routes)) ? body.routes : [],
+    key: item => item.id,
+    value: item => [item.url, (item.endpoints || []).slice().sort().join(", "),
+                    accessRules(item.secured, item.subscriptionGroup, item.opaRego) + (item.readOnly ? " · read-only" : "")]
+                    .join("  ·  "),
+    detail: item => [item.routing && "routing: " + item.routing + (item.host ? " (" + item.host + ")" : ""),
+                     item.rootContext && "backend root: " + item.rootContext].filter(Boolean).join("\n"),
+    nodesLabel: (present, total, r) => `${r.agreeing}/${total}`,
+    nodesClass: r => r.missing ? "bad" : (r.differs ? "warn" : "ok"),
+    missingTitle: "Missing on:",
+    empty: "No WebDAV routes.",
+  },
   invalid: {
     path: "/info/invalid-services",
     button: "Invalid services",
@@ -590,7 +634,13 @@ const VIEWS = {
 let view = "routes";
 const resultsByView = {};
 
-async function fetchNode(node, token, path) {
+/** "secured · group X · policy Y", or "open" when the route declares no rule. */
+function accessRules(secured, group, rego) {
+  const parts = [secured ? "secured" : null, group ? "group " + group : null, rego ? "policy " + rego : null].filter(Boolean);
+  return parts.length ? parts.join(" · ") : "open";
+}
+
+async function fetchNode(node, token, path, extract) {
   const started = performance.now();
   try {
     const res = await fetch("/proxy", {
@@ -601,9 +651,12 @@ async function fetchNode(node, token, path) {
     const body = await res.json();
     const ms = Math.round(performance.now() - started);
     if (body.error) return { node, ms, error: body.error };
+    // A node with that gateway switched off answers 404 "… not enabled": say so, it is not a failure.
+    if (body.status === 404 && /not enabled/i.test(String(body.body))) return { node, ms, error: "Gateway not enabled on this node" };
     if (body.status !== 200) return { node, ms, error: `HTTP ${body.status}: ${String(body.body).slice(0, 200)}` };
     let items;
     try { items = JSON.parse(body.body); } catch { return { node, ms, error: "Response is not JSON" }; }
+    if (extract) items = extract(items);
     return { node, ms, items: Array.isArray(items) ? items : [] };
   } catch (e) {
     return { node, ms: Math.round(performance.now() - started), error: "Local helper unreachable: " + e.message };
@@ -614,10 +667,10 @@ async function run(which) {
   if (which !== "truststore") propagation++;   // leaving the trust store stops a pending refresh loop
   view = which;
   const cfg = VIEWS[which];
-  const btn = { routes: $("run"), invalid: $("runInvalid"), truststore: $("runTrust") }[which];
+  const btn = { routes: $("run"), ws: $("runWs"), webdav: $("runDav"), invalid: $("runInvalid"), truststore: $("runTrust") }[which];
   btn.disabled = true; btn.textContent = "Loading…";
   const token = await currentToken();
-  resultsByView[which] = await Promise.all(nodes.map(n => fetchNode(n, token, cfg.path)));
+  resultsByView[which] = await Promise.all(nodes.map(n => fetchNode(n, token, cfg.path, cfg.extract)));
   btn.disabled = false; btn.textContent = cfg.button;
   render();
 }
@@ -1518,6 +1571,8 @@ $("add").onclick = addNode;
 $("node").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); addNode(); } });
 $("run").onclick = () => run("routes");
 $("runInvalid").onclick = () => run("invalid");
+$("runWs").onclick = () => run("ws");
+$("runDav").onclick = () => run("webdav");
 $("runTrust").onclick = () => { propagation++; run("truststore"); };
 $("filter").oninput = render;
 $("onlyDiff").onchange = render;

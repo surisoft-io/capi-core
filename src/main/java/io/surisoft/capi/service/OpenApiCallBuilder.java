@@ -48,18 +48,8 @@ public class OpenApiCallBuilder {
         Map<String, Object> remaining = new LinkedHashMap<>();
         if (arguments != null) remaining.putAll(arguments);
 
-        Set<String> pathParamNames = extractPlaceholders(pathTemplate);
-        String resolvedPath = pathTemplate;
-        for (String name : pathParamNames) {
-            Object value = remaining.remove(name);
-            if (value == null) {
-                throw new OpenApiCallException("Missing required path parameter: " + name);
-            }
-            String encoded = URLEncoder.encode(String.valueOf(value), StandardCharsets.UTF_8)
-                    // path segments shouldn't encode '+' as space, prefer %20
-                    .replace("+", "%20");
-            resolvedPath = resolvedPath.replace("{" + name + "}", encoded);
-        }
+        String resolvedPath = resolvePath(pathTemplate, remaining);
+        remaining.keySet().removeAll(extractPlaceholders(pathTemplate));
 
         boolean methodAllowsBody = methodAllowsBody(httpMethod);
         Object body = remaining.remove(BODY_KEY);
@@ -100,7 +90,38 @@ public class OpenApiCallBuilder {
         } catch (IllegalArgumentException e) {
             throw new OpenApiCallException("Invalid backend URL: " + fullUrl, e);
         }
+        // Backstop: the call goes exactly where the operation says, with no dot segment for the
+        // backend (or a proxy in front of it) to resolve elsewhere.
+        if (hasDotSegment(uri.getRawPath())) {
+            throw new OpenApiCallException("Invalid backend path: dot segments are not allowed");
+        }
         return new Built(uri, httpMethod.toUpperCase(), bodyJson);
+    }
+
+    /**
+     * The operation path with its placeholders filled from {@code arguments}, each value
+     * percent-encoded as one segment. Used both to build the call and to tell the authorization gate
+     * which path is being called, so the two can never disagree.
+     */
+    public static String resolvePath(String pathTemplate, Map<String, Object> arguments) throws OpenApiCallException {
+        String resolvedPath = pathTemplate == null ? "" : pathTemplate;
+        for (String name : extractPlaceholders(resolvedPath)) {
+            Object value = arguments == null ? null : arguments.get(name);
+            if (value == null) {
+                throw new OpenApiCallException("Missing required path parameter: " + name);
+            }
+            String raw = String.valueOf(value);
+            // URL encoding leaves '.' alone, so "." or ".." would become a dot segment and move the
+            // call to another path of the backend (or out of the service's root context).
+            if (raw.equals(".") || raw.equals("..")) {
+                throw new OpenApiCallException("Invalid value for path parameter: " + name);
+            }
+            String encoded = URLEncoder.encode(raw, StandardCharsets.UTF_8)
+                    // path segments shouldn't encode '+' as space, prefer %20
+                    .replace("+", "%20");
+            resolvedPath = resolvedPath.replace("{" + name + "}", encoded);
+        }
+        return resolvedPath;
     }
 
     static Set<String> extractPlaceholders(String template) {
@@ -132,6 +153,18 @@ public class OpenApiCallBuilder {
             parts.add(k + "=" + v);
         }
         return String.join("&", parts);
+    }
+
+    private static boolean hasDotSegment(String rawPath) {
+        if (rawPath == null) {
+            return false;
+        }
+        for (String segment : rawPath.split("/", -1)) {
+            if (segment.equals(".") || segment.equals("..")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static String joinPath(String base, String path) {

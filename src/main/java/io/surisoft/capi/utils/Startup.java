@@ -337,7 +337,9 @@ public class Startup {
     private void startOauth2Service() {
         if(configuration.getOauth2().isEnabled()) {
             log.info("Configuring oauth2 Support");
-            oauth2Provider = new Oauth2Provider(configuration.getOauth2().getKeys());
+            CAPIConfiguration.Oauth2 oauth2 = configuration.getOauth2();
+            oauth2Provider = new Oauth2Provider(oauth2.getKeys(), oauth2.getIssuers(), oauth2.getAudiences(),
+                    oauth2.getKeysRefreshInterval());
             jwtProcessorList = oauth2Provider.getJwtProcessor(capiSslContextHolder);
         }
     }

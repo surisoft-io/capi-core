@@ -483,6 +483,100 @@ class WebsocketGatewayTest {
     }
 
     @Test
+    void accessLog_hasTheSameFieldsAsRest_andTheLeftmostEntryAsClientIp() throws Exception {
+        int port = pickPort();
+        String clientKey = "/test/ws";
+        String requestPath = "/capi/test/ws/extra";
+        when(websocketUtils.getWebclientId(requestPath)).thenReturn(clientKey);
+        when(websocketUtils.normalizePathForForwarding(any(WebsocketClient.class), eq(requestPath))).thenReturn("/extra");
+        WebsocketClient wsClient = new WebsocketClient();
+        wsClient.setServiceId("test");
+        wsClient.setPath("/capi/test/ws");
+        wsClient.setRequiresSubscription(false);
+        wsClient.setHttpHandler(exchange -> {
+            exchange.setStatusCode(200);
+            exchange.endExchange();
+        });
+        webSocketClients.put(clientKey, wsClient);
+        runningGateway = new WebsocketGateway(port, 2, webSocketClients, websocketUtils, null,
+                accessControlAllowHeaders, null);
+        runningGateway.runProxy();
+
+        ch.qos.logback.classic.Logger accessLogger =
+                (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger("capi.access");
+        ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> appender =
+                new ch.qos.logback.core.read.ListAppender<>();
+        appender.start();
+        accessLogger.addAppender(appender);
+        accessLogger.setLevel(ch.qos.logback.classic.Level.INFO);
+        try {
+            HttpClient.newHttpClient().send(HttpRequest.newBuilder()
+                    .uri(URI.create("http://localhost:" + port + requestPath))
+                    .header("X-Forwarded-For", "203.0.113.50, 70.41.3.18")
+                    .header("User-Agent", "okhttp/4.11.0")
+                    .GET().build(), HttpResponse.BodyHandlers.ofString());
+            for (int i = 0; i < 200 && appender.list.isEmpty(); i++) {
+                Thread.sleep(10);
+            }
+            assertEquals(1, appender.list.size());
+            var event = appender.list.get(0);
+
+            assertTrue(event.getFormattedMessage().matches("GET /capi/test/ws/extra 200 \\d+ms 203\\.0\\.113\\.50"),
+                    "the leftmost entry, not the whole first header line: " + event.getFormattedMessage());
+            java.util.Map<String, Object> fields = new java.util.HashMap<>();
+            for (Object argument : event.getArgumentArray()) {
+                var marker = (net.logstash.logback.marker.SingleFieldAppendingMarker) argument;
+                var getter = net.logstash.logback.marker.SingleFieldAppendingMarker.class.getDeclaredMethod("getFieldValue");
+                getter.setAccessible(true);
+                fields.put(marker.getFieldName(), getter.invoke(marker));
+            }
+            assertEquals("203.0.113.50", fields.get("client_ip"));
+            assertEquals("203.0.113.50, 70.41.3.18", fields.get("forwarded_for"));
+            assertEquals("127.0.0.1", fields.get("peer"));
+            assertEquals("okhttp/4.11.0", fields.get("user_agent"));
+            assertTrue(fields.containsKey("response_bytes"));
+        } finally {
+            accessLogger.detachAppender(appender);
+        }
+    }
+
+    @Test
+    void authorize_recordsTheVerifiedSubject_onlyWhenEnabled() {
+        com.nimbusds.jose.jwk.RSAKey trusted = io.surisoft.capi.utils.TestJwts.newKey();
+        WebsocketGateway gateway = new WebsocketGateway(pickPort(), 2, webSocketClients, websocketUtils, null,
+                accessControlAllowHeaders, null);
+        gateway.setHttpUtils(new io.surisoft.capi.utils.HttpUtils(null,
+                List.of(io.surisoft.capi.utils.TestJwts.processorFor(trusted))));
+        WebsocketClient wsClient = new WebsocketClient();
+        wsClient.setServiceId("test");
+        wsClient.setCanonicalServiceId("test:v1");
+        wsClient.setRequiresSubscription(true);
+        wsClient.setSubscriptionRole("premium");
+        String good = io.surisoft.capi.utils.TestJwts.tokenWithSubscriptions(trusted, "user-1", 300, "premium");
+
+        io.undertow.server.HttpServerExchange off = upgradeWithBearer(good);
+        assertEquals(0, gateway.authorize(wsClient, off));
+        assertNull(off.getAttachment(io.surisoft.capi.utils.AccessLogFields.VERIFIED_SUBJECT), "off by default");
+
+        gateway.setAccessLogSubject(true);
+        io.undertow.server.HttpServerExchange on = upgradeWithBearer(good);
+        assertEquals(0, gateway.authorize(wsClient, on));
+        assertEquals("user-1", on.getAttachment(io.surisoft.capi.utils.AccessLogFields.VERIFIED_SUBJECT));
+
+        io.undertow.server.HttpServerExchange refused = upgradeWithBearer(
+                io.surisoft.capi.utils.TestJwts.tokenWithSubscriptions(trusted, "other", 300, "basic"));
+        assertEquals(403, gateway.authorize(wsClient, refused));
+        assertNull(refused.getAttachment(io.surisoft.capi.utils.AccessLogFields.VERIFIED_SUBJECT));
+    }
+
+    private static io.undertow.server.HttpServerExchange upgradeWithBearer(String token) {
+        io.undertow.server.HttpServerExchange exchange = new io.undertow.server.HttpServerExchange(null);
+        exchange.setRequestMethod(io.undertow.util.Methods.GET);
+        exchange.getRequestHeaders().put(io.undertow.util.Headers.AUTHORIZATION, "Bearer " + token);
+        return exchange;
+    }
+
+    @Test
     void runProxy_blockedPath_returns404AndNeverForwards() throws Exception {
         int port = pickPort();
 

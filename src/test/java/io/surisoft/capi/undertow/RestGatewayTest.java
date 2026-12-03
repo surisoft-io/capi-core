@@ -598,6 +598,63 @@ class RestGatewayTest {
 
     // === Emergency blocklist (capi.blockedPaths) ===
 
+    // === Context path: /api/svc/v1 and /svc/v1 ===
+
+    private HttpResponse<String> preflight(int port, String path) throws Exception {
+        return HttpClient.newHttpClient().send(
+                HttpRequest.newBuilder().uri(URI.create("http://localhost:" + port + path))
+                        .method("OPTIONS", HttpRequest.BodyPublishers.noBody())
+                        .header("Origin", "https://app.example").build(),
+                HttpResponse.BodyHandlers.ofString());
+    }
+
+    private int get(int port, String path) throws Exception {
+        return HttpClient.newHttpClient().send(
+                HttpRequest.newBuilder().uri(URI.create("http://localhost:" + port + path)).GET().build(),
+                HttpResponse.BodyHandlers.ofString()).statusCode();
+    }
+
+    @Test
+    void contextPath_optionalByDefault_butTheAliasIsCounted() throws Exception {
+        int port = pickPort();
+        restClientMap.put("/my-service/v1", createOpenRestClient("/my-service/v1"));
+        io.micrometer.core.instrument.simple.SimpleMeterRegistry registry = new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+        RestGateway gw = createGateway(port);
+        gw.setMeterRegistry(registry);
+        runningGateway = gw;
+        runningGateway.runProxy();
+
+        assertEquals(200, get(port, "/api/my-service/v1/items"));
+        assertEquals(200, get(port, "/my-service/v1/items"), "unchanged: callers may rely on the alias");
+        assertEquals(404, get(port, "/scanner/probe/x"));
+
+        assertEquals(1.0, registry.get("capi_context_path_total").tag("action", "observed").counter().count(),
+                "only the call that reached a route without /api; unknown paths are not counted");
+    }
+
+    @Test
+    void contextPath_required_unprefixedIsAnUnknownRoute() throws Exception {
+        int port = pickPort();
+        restClientMap.put("/my-service/v1", createOpenRestClient("/my-service/v1"));
+        io.micrometer.core.instrument.simple.SimpleMeterRegistry registry = new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+        RestGateway gw = createGateway(port);
+        gw.setMeterRegistry(registry);
+        gw.setRequireContextPath(true);
+        runningGateway = gw;
+        runningGateway.runProxy();
+
+        assertEquals(200, get(port, "/api/my-service/v1/items"));
+        assertEquals(404, get(port, "/my-service/v1/items"));
+        HttpResponse<String> aliasPreflight = preflight(port, "/my-service/v1/items");
+        HttpResponse<String> unknownPreflight = preflight(port, "/scanner/probe/x");
+        assertEquals(unknownPreflight.statusCode(), aliasPreflight.statusCode(), "a preflight is answered as for an unknown route");
+        assertEquals(unknownPreflight.headers().firstValue("Access-Control-Allow-Origin"),
+                aliasPreflight.headers().firstValue("Access-Control-Allow-Origin"), "with no route's CORS policy");
+        assertEquals(200, get(port, "/health"), "the health check stays outside the context path");
+        assertEquals(2.0, registry.get("capi_context_path_total").tag("action", "rejected").counter().count(),
+                "the GET and the preflight to the alias; the unknown path and /health are not counted");
+    }
+
     @Test
     void blockedPaths_returns404AndNeverReachesBackend() throws Exception {
         int port = pickPort();
@@ -790,6 +847,23 @@ class RestGatewayTest {
                 HttpResponse.BodyHandlers.ofString());
 
         assertEquals(400, resp.statusCode());
+    }
+
+    @Test
+    void eventStream_onAnUnknownRoute_isA404LikeAnyUnknownRoute() throws Exception {
+        int port = pickPort();
+        restClientMap.put("/my-service/v1", createOpenRestClient("/my-service/v1"));
+        runningGateway = createGateway(port);
+        runningGateway.runProxy();
+
+        HttpResponse<String> resp = HttpClient.newHttpClient().send(
+                HttpRequest.newBuilder()
+                        .uri(URI.create("http://localhost:" + port + "/unknown-app/stream/events"))
+                        .header("Accept", "text/event-stream")
+                        .POST(HttpRequest.BodyPublishers.ofString("{}")).build(),
+                HttpResponse.BodyHandlers.ofString());
+
+        assertEquals(404, resp.statusCode(), "a probe must not tell unknown routes apart by its headers");
     }
 
     // === Secured service without token ===
@@ -1849,6 +1923,77 @@ class RestGatewayTest {
         assertEquals("127.0.0.1", accessField(event, "client_ip"));
     }
 
+    @Test
+    void accessLog_jsonOnlyFields_userAgentChainAndSizes() throws Exception {
+        var event = accessEventFor("User-Agent", "okhttp/4.11.0",
+                "X-Forwarded-For", "203.0.113.50, 70.41.3.18");
+
+        assertEquals("okhttp/4.11.0", accessField(event, "user_agent"));
+        assertEquals("203.0.113.50, 70.41.3.18", accessField(event, "forwarded_for"),
+                "the whole chain, not only the leftmost entry");
+        assertEquals("127.0.0.1", accessField(event, "peer"), "the connection address, whatever the chain says");
+        assertEquals(11L, accessField(event, "response_bytes"), "{\"ok\":true} is 11 bytes");
+        assertNull(accessField(event, "request_bytes"), "a GET declares no Content-Length");
+        assertNull(accessField(event, "trace_id"), "no tracer, no trace id");
+        assertNull(accessField(event, "user_subject"));
+        assertTrue(event.getFormattedMessage().matches("GET /api/my-service/v1 200 \\d+ms 203\\.0\\.113\\.50"),
+                "the extra fields must not change the plain-text line: " + event.getFormattedMessage());
+    }
+
+    @Test
+    void accessLog_requestBytes_isTheDeclaredContentLength() throws Exception {
+        int port = pickPort();
+        restClientMap.put("/my-service/v1", createOpenRestClient("/my-service/v1"));
+        runningGateway = createGateway(port);
+        runningGateway.runProxy();
+        var appender = attachAccessLogAppender();
+
+        HttpClient.newHttpClient().send(HttpRequest.newBuilder()
+                .uri(URI.create("http://localhost:" + port + "/api/my-service/v1"))
+                .POST(HttpRequest.BodyPublishers.ofString("{\"id\":42}")).build(), HttpResponse.BodyHandlers.ofString());
+
+        assertEquals(9L, accessField(awaitAccessEvents(appender, 1).get(0), "request_bytes"));
+    }
+
+    private List<ch.qos.logback.classic.spi.ILoggingEvent> awaitAccessEvents(
+            ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> appender, int count)
+            throws InterruptedException {
+        for (int i = 0; i < 200 && appender.list.size() < count; i++) {
+            Thread.sleep(10);
+        }
+        assertEquals(count, appender.list.size(), "access-log events");
+        return appender.list;
+    }
+
+    @Test
+    void accessLog_subject_onlyWhenEnabled_andOnlyFromAVerifiedToken() throws Exception {
+        int port = pickPort();
+        java.util.List<String> seen = new java.util.ArrayList<>();
+        com.nimbusds.jose.jwk.RSAKey trusted = io.surisoft.capi.utils.TestJwts.newKey();
+        restClientMap.put("/open-svc/v1", createPathEchoRestClient("/open-svc/v1", seen));
+        RestGateway gw = createVerifyingGateway(port, "/plain-secured/v1", seen,
+                java.util.List.of(io.surisoft.capi.utils.TestJwts.processorFor(trusted)));
+        runningGateway = gw;
+        runningGateway.runProxy();
+        var appender = attachAccessLogAppender();
+
+        String good = io.surisoft.capi.utils.TestJwts.tokenWithSubscriptions(trusted, "user-1", 300, "premium");
+        String forged = io.surisoft.capi.utils.TestJwts.tokenWithSubscriptions(io.surisoft.capi.utils.TestJwts.newKey(), "intruder", 300, "premium");
+
+        assertEquals(200, getWithBearer(port, "/api/plain-secured/v1/x", good));
+        assertNull(accessField(awaitAccessEvents(appender, 1).get(0), "user_subject"), "off by default");
+
+        gw.setAccessLogSubject(true);
+        assertEquals(401, getWithBearer(port, "/api/plain-secured/v1/x", forged));
+        assertEquals(200, getWithBearer(port, "/api/open-svc/v1/x", good));       // unsecured: nothing verified it
+        assertEquals(200, getWithBearer(port, "/api/plain-secured/v1/x", good));
+        var events = awaitAccessEvents(appender, 4);
+
+        assertNull(accessField(events.get(1), "user_subject"), "a refused token never names anyone");
+        assertNull(accessField(events.get(2), "user_subject"), "a token nobody verified is not trusted");
+        assertEquals("user-1", accessField(events.get(3), "user_subject"));
+    }
+
     // === /definitions/openapi/{serviceId} ===
 
     private Service createServiceWithOpenApi(String serviceId,
@@ -1993,5 +2138,18 @@ class RestGatewayTest {
                 HttpResponse.BodyHandlers.ofString());
 
         assertEquals(405, resp.statusCode());
+    }
+
+    @Test
+    void canonicalPath_opaSeesTheContextPathWhetherOrNotTheCallerWroteIt() {
+        RestGateway gw = new RestGateway(0, 1, "/api", new java.util.concurrent.ConcurrentHashMap<>(), null, null, null, java.util.List.of(), "");
+        assertEquals("/api/orders/v1/x", gw.canonicalPath("/api/orders/v1/x"));
+        assertEquals("/api/orders/v1/x", gw.canonicalPath("/orders/v1/x"),
+                "leaving /api out must not sidestep a policy that matches /api/...");
+        assertEquals("/api/apiZ/v1/x", gw.canonicalPath("/apiZ/v1/x"), "/apiZ is not /api followed by Z");
+        assertEquals("/api", gw.canonicalPath("/api"));
+
+        RestGateway root = new RestGateway(0, 1, "/", new java.util.concurrent.ConcurrentHashMap<>(), null, null, null, java.util.List.of(), "");
+        assertEquals("/orders/v1/x", root.canonicalPath("/orders/v1/x"));
     }
 }

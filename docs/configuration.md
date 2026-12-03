@@ -47,6 +47,7 @@ capi:
     listeningAddress: 0.0.0.0
     contextPath: /api
     rejectDotSegments: false
+    requireContextPath: false
     connectionRequestTimeout: 5000
     requestTimeout: 5000
     responseTimeout: 120000
@@ -128,6 +129,7 @@ capi:
     service: capi
     destination: localhost:5444
     filePath: /var/log/capi/capi-access.log
+    logSubject: false
 
   throttle:
     enabled: false
@@ -262,6 +264,12 @@ capi:
 |-------|---------|-------------|
 | `apiKeyStore.enabled` | `false` | Enable the API-key gate, with keys held in Consul KV. Services opt in with the `api-key` metadata key. |
 
+Keys are re-read from Consul KV every `consulCatalogDiscoverInterval`. Removing a service's entry revokes its keys,
+including the last entry under the prefix (Consul then answers `404`, which before 2.25.8 left every
+cached key valid until a restart). An entry that cannot be parsed keeps that service's previous keys
+and is logged, without holding back the other services. A Consul error (`403`, `5xx`, unreachable)
+keeps the cached keys, since it says nothing about them.
+
 ### REST
 
 | Field | Default | Description |
@@ -271,6 +279,7 @@ capi:
 | `rest.listeningAddress` | `0.0.0.0` | Bind address. |
 | `rest.contextPath` | `/api` | Base path for all REST routes. |
 | `rest.rejectDotSegments` | `false` | Refuse a request whose path contains a `.` or `..` **segment** (path parameters ignored, so `..;` counts) with `400`. While false the request is forwarded exactly as before and only counted, via `capi_dot_segment_requests_total{action="observed"}` — watch that stay at zero on real traffic, then turn it on. Segment-wise, so ordinary paths like `/range/1..10` or `/report..pdf` are unaffected. See [Security](security.md#path-handling). |
+| `rest.requireContextPath` | `false` | Only route requests under `rest.contextPath`. While false, `/orders/v1/x` reaches the same backend as `/api/orders/v1/x`, so a rule in front of CAPI (NGINX, WAF) or a dashboard matching `/api/...` does not see that call; OPA always sees the `/api/...` form either way. When true, the unprefixed form gets the `404` of an unknown route (CORS preflights included). A call that reaches a route without the prefix is counted in `capi_context_path_total{action="observed"|"rejected"}`; unknown paths are not. `/health` is unaffected. |
 | `rest.connectionRequestTimeout` | `5000` | Time (ms) to obtain a connection from the pool. |
 | `rest.requestTimeout` | `5000` | Total request timeout (ms). |
 | `rest.maxRequestSize` | `-1` | Largest request body, in bytes; `-1` means unlimited. **Pinned explicitly rather than inherited:** Undertow changed its own `DEFAULT_MAX_ENTITY_SIZE` from unlimited to 2 MiB in 2.3.21, so 2.23–2.23.3 silently rejected every body over 2 MiB with `400 Bad Request`, streamed proxy bodies included. The default restores pre-2.23 behaviour. If you set a bound, raise `rest.responseTimeout` to match what that size needs at your clients' real throughput — `maxRequestTime` is a wall-clock watchdog that covers the upload, so a large body on a slow link fails with `504` instead. |
@@ -359,6 +368,9 @@ multi-instance shared-state rule.
 | `oauth2.enabled` | `false` | Enable OAuth2/OIDC token validation. |
 | `oauth2.cookieName` | — | Cookie name to extract tokens from (for browser clients). |
 | `oauth2.keys` | — | List of JWKS endpoint URLs. Multiple providers supported. |
+| `oauth2.keysRefreshInterval` | `300000` | How often (ms) the keys are re-fetched in the background. A token naming a key id CAPI does not hold also triggers a refresh, at most once every 30 s per endpoint; that token is refused and the next one is accepted, since verification never waits on the identity provider. A failed fetch keeps the current keys. `0` fetches the keys once at startup only (the behaviour before 2.25.8, when a rotated key was refused and a removed one stayed trusted until a restart). |
+| `oauth2.issuers` | — | Accepted `iss` values. Unset or empty accepts any token signed by a key in `oauth2.keys`. |
+| `oauth2.audiences` | — | Accepted `aud` values: a token's `aud` must hold at least one. Unset or empty accepts any audience. Setting it refuses tokens issued for other clients and ID tokens; with Keycloak, add an audience mapper for CAPI's client id first. |
 
 See [Security](security.md) for details.
 
@@ -387,6 +399,18 @@ See [Security](security.md) for details.
 | `traces.endpoint` | — | OTLP HTTP endpoint (e.g. `http://otel-collector:4318`). |
 | `traces.extraMetadataPrefix` | — | Prefix for extracting extra service metadata from Consul into trace attributes. |
 | `traces.traceSubject` | `false` | Record the token's `sub` on the REST span as `capi.token.requester.subject`. Only when an authorization gate **verified** the token for that request — never for an unsecured or API-key-only service or a refused request, so a forged token cannot put a name in a trace. Off by default because `sub` identifies a person: check that your trace retention allows it. |
+
+Each REST span also records where the request came from, with the same values as the
+access log: `client.address` (the leftmost `X-Forwarded-For` entry, else the connection address),
+`network.peer.address` (the connection address),
+`capi.incoming.request.forwarded_for` (the whole chain, as an array), `capi.incoming.request.original.ip`
+(the leftmost entry, kept for existing dashboards), `user_agent.original`, `http.request.body.size` (the
+declared `Content-Length`) and `http.response.body.size`.
+
+CAPI sends the backend its span as the parent, in the W3C `traceparent` (and `tracestate`) header, so the
+backend can log the same trace id as CAPI's access log (`trace_id`) and join the trace. When the caller
+already sends a valid `traceparent`, CAPI's span continues that trace instead of starting a new one, and
+the backend receives CAPI's span as its parent. With tracing off, CAPI does not touch these headers.
 
 ### CORS
 
@@ -419,6 +443,23 @@ See [Security](security.md) for details.
 | `accessLogs.service` | — | Service identifier. |
 | `accessLogs.destination` | — | Remote log destination (host:port). |
 | `accessLogs.filePath` | — | Path for rolling access log file (e.g. `/var/log/capi/capi-access.log`). Rotation: 100MB per file, 30 days, 3GB cap. |
+| `accessLogs.logSubject` | `false` | Add the token's `sub` to each REST and WebSocket access-log entry as `user_subject`. Only when an authorization gate **verified** the token for that request, as for `traces.traceSubject`. Off by default because `sub` identifies a person: check that your log retention allows it. |
+
+Each REST and WebSocket access-log entry keeps its plain-text line, `VERB PATH STATUS Nms IP`, with these fields:
+`http_method`, `http_path`, `http_status`, `duration_ms` and `client_ip` (the leftmost `X-Forwarded-For`
+entry, else the connection address). The JSON document also carries the following, each only when it has a value:
+
+| Field | Content |
+|-------|---------|
+| `trace_id` | The OpenTelemetry trace id of the request, when tracing is on. |
+| `user_agent` | The `User-Agent` header, cut at 512 characters. Set by the caller. |
+| `forwarded_for` | The `X-Forwarded-For` chain as CAPI received it, oldest hop first, as one string (`a, b`). |
+| `peer` | The address of the connection CAPI accepted: the last hop (load balancer, proxy) or the client when nothing is in between. |
+| `request_bytes` | The declared `Content-Length`. Absent for a body sent without one (chunked). |
+| `response_bytes` | Bytes CAPI sent to the client. |
+| `user_subject` | The verified token's `sub`, with `logSubject` on. |
+
+The query string is not logged.
 
 ### Throttling
 

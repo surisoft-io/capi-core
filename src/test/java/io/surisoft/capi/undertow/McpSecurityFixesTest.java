@@ -4,6 +4,7 @@ import com.nimbusds.jose.jwk.RSAKey;
 import io.surisoft.capi.configuration.CAPIConfiguration;
 import io.surisoft.capi.oidc.AccessGate;
 import io.surisoft.capi.schema.OpaResult;
+import io.surisoft.capi.schema.McpTool;
 import io.surisoft.capi.schema.Service;
 import io.surisoft.capi.schema.ServiceMeta;
 import io.surisoft.capi.service.OpaWasmService;
@@ -108,6 +109,24 @@ class McpSecurityFixesTest {
         return (AccessGate.Decision) m.invoke(gateway, exchange, service);
     }
 
+    private static AccessGate.Decision authorizeTool(McpGateway gateway, HttpServerExchange exchange, Service service,
+                                                     McpTool tool) throws Exception {
+        Method m = McpGateway.class.getDeclaredMethod("authorizeTool", HttpServerExchange.class, Service.class, McpTool.class,
+                String.class, String.class);
+        m.setAccessible(true);
+        return (AccessGate.Decision) m.invoke(gateway, exchange, service, tool, null, null);
+    }
+
+    /** A tool promoted from an OpenAPI operation that does, or does not, require security. */
+    private static McpTool promoted(boolean operationSecured) {
+        McpTool tool = new McpTool();
+        tool.setName("svc_op");
+        tool.setHttpMethod("GET");
+        tool.setHttpPathTemplate("/orders/{id}");
+        tool.setOperationSecured(operationSecured);
+        return tool;
+    }
+
     private static boolean isVerified(McpGateway gateway, String token) throws Exception {
         Method m = McpGateway.class.getDeclaredMethod("isVerified", String.class);
         m.setAccessible(true);
@@ -206,6 +225,94 @@ class McpSecurityFixesTest {
         OpaWasmService opa = readyOpa(true);
         assertTrue(authorize(gateway(opa), exchange(null), service(false, null, null)).allowed());
         verify(opa, never()).evaluate(any(), any(), any(), anyBoolean(), any());
+    }
+
+    // ---- promoted tools are decided per operation, as REST decides the same operation ----
+
+    @Test
+    void promotedSecuredOperation_onUnsecuredService_needsAToken() throws Exception {
+        AccessGate.Decision d = authorizeTool(gateway(readyOpa(true)), exchange(null), service(false, null, "capi/orders"), promoted(true));
+        assertEquals(AccessGate.Outcome.UNAUTHENTICATED, d.outcome(),
+                "REST refuses this operation to anonymous callers; MCP used to serve it");
+    }
+
+    @Test
+    void promotedSecuredOperation_withNoRule_isRefusedEvenAnonymously() throws Exception {
+        assertEquals(AccessGate.Outcome.FORBIDDEN,
+                authorizeTool(gateway(null), exchange(null), service(false, null, null), promoted(true)).outcome(),
+                "no group and no policy: refused before the token is looked at, as on REST");
+    }
+
+    @Test
+    void promotedSecuredOperation_withNoRule_isRefused_likeRest() throws Exception {
+        AccessGate.Decision d = authorizeTool(gateway(null), exchange(TestJwts.token(KEY, "alice", 300)),
+                service(false, null, null), promoted(true));
+        assertEquals(AccessGate.Outcome.FORBIDDEN, d.outcome(), "a valid token alone is not a rule");
+    }
+
+    @Test
+    void promotedSecuredOperation_policyDecides() throws Exception {
+        String token = TestJwts.token(KEY, "alice", 300);
+        assertTrue(authorizeTool(gateway(readyOpa(true)), exchange(token), service(false, null, "capi/orders"), promoted(true)).allowed());
+        assertEquals(AccessGate.Outcome.FORBIDDEN,
+                authorizeTool(gateway(readyOpa(false)), exchange(token), service(false, null, "capi/orders"), promoted(true)).outcome());
+    }
+
+    @Test
+    void promotedAnonymousOperation_isOpen_likeRest() throws Exception {
+        OpaWasmService opa = readyOpa(false);
+        assertTrue(authorizeTool(gateway(opa), exchange(null), service(false, null, "capi/orders"), promoted(false)).allowed(),
+                "with secured: false the spec decides, and this operation is anonymous");
+        verify(opa, never()).evaluate(any(), any(), any(), anyBoolean(), any());
+    }
+
+    @Test
+    void securedService_coversItsAnonymousOperationsToo() throws Exception {
+        assertEquals(AccessGate.Outcome.UNAUTHENTICATED,
+                authorizeTool(gateway(null), exchange(null), service(true, null, "capi/orders"), promoted(false)).outcome(),
+                "secured: true wins over the spec, as on REST");
+    }
+
+    @Test
+    void toolNotFromASpec_isStillDecidedPerService() throws Exception {
+        McpTool tagDefined = new McpTool();
+        tagDefined.setName("svc_tag_tool");
+        assertEquals(AccessGate.Outcome.UNAUTHENTICATED,
+                authorizeTool(gateway(readyOpa(true)), exchange(null), service(false, null, "capi/orders"), tagDefined).outcome());
+    }
+
+    @Test
+    void promotedToolCall_reachesOpaAsTheRestCallItMapsTo() throws Exception {
+        McpGateway gateway = gateway(readyOpa(true));
+        CAPIConfiguration config = new CAPIConfiguration();
+        CAPIConfiguration.Rest rest = new CAPIConfiguration.Rest();
+        rest.setContextPath("/api");
+        config.setRest(rest);
+        set(gateway, "configuration", config);
+
+        Service service = service(false, null, "capi/orders");
+        service.setContext("/orders/v1");
+        Method restPathOf = McpGateway.class.getDeclaredMethod("restPathOf", Service.class, McpTool.class, Object.class);
+        restPathOf.setAccessible(true);
+        assertEquals("/api/orders/v1/orders/a%2Fb", restPathOf.invoke(gateway, service, promoted(true), java.util.Map.of("id", "a/b")));
+        assertNull(restPathOf.invoke(gateway, service, promoted(true), java.util.Map.of("id", "..")),
+                "an unbuildable path is not guessed at");
+
+        Method m = McpGateway.class.getDeclaredMethod("authorizeTool", HttpServerExchange.class, Service.class, McpTool.class,
+                String.class, String.class);
+        m.setAccessible(true);
+        m.invoke(gateway, exchange(TestJwts.token(KEY, "alice", 300)), service, promoted(true), "GET", "/api/orders/v1/orders/42");
+
+        org.mockito.ArgumentCaptor<java.util.Map<String, Object>> request = org.mockito.ArgumentCaptor.forClass(java.util.Map.class);
+        verify((OpaWasmService) field(gateway, "opaWasmService"), atLeastOnce()).evaluate(any(), any(), any(), anyBoolean(), request.capture());
+        assertEquals("GET", request.getValue().get("method"));
+        assertEquals("/api/orders/v1/orders/42", request.getValue().get("path"), "the path a REST policy already matches");
+    }
+
+    private static Object field(Object target, String name) throws Exception {
+        java.lang.reflect.Field f = target.getClass().getDeclaredField(name);
+        f.setAccessible(true);
+        return f.get(target);
     }
 
     // ---- session identity is derived one way, so mint and check agree ----

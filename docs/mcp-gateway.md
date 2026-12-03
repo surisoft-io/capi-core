@@ -151,11 +151,14 @@ The existing CAPI authorization pipeline is reused without replacement:
 3. Authorization decision via OPA (Rego)
 4. Route execution or rejection (401 / 403)
 
-For MCP, the OPA input is extended with additional context:
-
-- MCP client identity (e.g. `claude-desktop`)
-- MCP session metadata
-- Tool name and tool metadata
+The OPA input is the one every listener sends (see [Security](security.md#opa-input)): the verified
+token's claims, `service`, and `client` (the caller's address and `X-Forwarded-For` chain). For a
+`tools/call` on a tool promoted from OpenAPI it also carries `method` and `path` as the REST call the
+tool maps to, `/api/<service>/<group>/<operation path with its parameters filled in>`, so a policy
+written for the REST route decides the tool the same way. Other calls (`tools/list`, tag-defined and
+MCP-server tools, resources, prompts) carry no `method` or `path`, so write rules that use them as
+allow-lists, which refuse when the field is absent. The MCP client name, session and tool name are
+not sent.
 
 OPA policies remain centralized and declarative. MCP does not introduce a new authorization engine.
 
@@ -258,6 +261,8 @@ New MCP-specific metadata keys are introduced:
 This approach avoids a separate MCP registry and keeps service registration simple and backward compatible.
 
 Promoted tools are fully callable: `tools/call` resolves the operation, substitutes path placeholders from `arguments`, places the body in a JSON request body when present, and routes any remaining arguments to the query string for `GET`/`HEAD` or to the body for `POST`/`PUT`/`PATCH`. The incoming `Authorization` header is forwarded verbatim to the backend.
+
+A promoted tool is authorized exactly like its operation on the REST listener. With `secured: true`, every tool needs authorizing. With `secured: false`, the spec decides per operation: a tool whose operation requires security (its own `security`, or the spec's global one) needs a `subscription-group` or an `opa-rego` and a valid token, and is not listed in `tools/list` to a caller who is not allowed to call it; a tool whose operation is anonymous is open to everyone. Before 2.25.8, promoted tools were judged at service level, so an operation the REST listener refused to anonymous callers could be called anonymously through MCP.
 
 ## Signed Manifests
 
@@ -786,7 +791,7 @@ paths:
 | Remaining args, GET/HEAD | query string (form-encoded) |
 | Remaining args, POST/PUT/PATCH (no explicit `body`) | merged into the JSON body |
 
-The gateway forwards the incoming MCP request's `Authorization` header to the backend, so OAuth2/PKCE tokens carried by the agent reach the upstream service unchanged. Backend timeouts use the `mcp-tools-<name>-timeout` per-tool override or fall back to `mcp-timeout` and finally `capi.mcp.toolCallTimeout`. Failover across multiple Consul instances follows the same circuit-breaker policy used for tag-defined tools — child `mcp.upstream` spans are emitted per attempt when GenAI tracing is enabled. Missing required path params return JSON-RPC `-32602` (`INVALID_PARAMS`) without dispatching to a backend.
+The gateway forwards the incoming MCP request's `Authorization` header to the backend, so OAuth2/PKCE tokens carried by the agent reach the upstream service unchanged. Backend timeouts use the `mcp-tools-<name>-timeout` per-tool override or fall back to `mcp-timeout` and finally `capi.mcp.toolCallTimeout`. Failover across multiple Consul instances follows the same circuit-breaker policy used for tag-defined tools — child `mcp.upstream` spans are emitted per attempt when GenAI tracing is enabled. Missing required path params return JSON-RPC `-32602` (`INVALID_PARAMS`) without dispatching to a backend, and so does a path parameter whose value is `.` or `..`: each value is percent-encoded into a single segment, which leaves dots alone, so those two would otherwise move the call to another path of the backend.
 
 ### Connecting Claude Desktop or Cursor
 

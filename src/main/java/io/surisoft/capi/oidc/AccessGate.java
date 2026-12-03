@@ -130,6 +130,19 @@ public final class AccessGate {
      */
     public Decision authorize(String serviceId, @Nullable String subscriptionGroup, @Nullable String opaRego,
                               @Nullable String accessToken, @Nullable String method, @Nullable String path) {
+        return authorize(serviceId, subscriptionGroup, opaRego, accessToken, method, path, null);
+    }
+
+    /**
+     * As {@link #authorize(String, String, String, String, String, String)}, also telling the policy
+     * where the request came from: {@code input.client}, built by
+     * {@link io.surisoft.capi.utils.ClientAddress#describe}. Only calls that reach OPA see it: a
+     * service without {@code opa-rego}, an anonymous operation, or a request refused before OPA
+     * (no token, invalid token, not subscribed) is never checked against it.
+     */
+    public Decision authorize(String serviceId, @Nullable String subscriptionGroup, @Nullable String opaRego,
+                              @Nullable String accessToken, @Nullable String method, @Nullable String path,
+                              @Nullable java.util.Map<String, Object> client) {
         if (isBlank(subscriptionGroup) && isBlank(opaRego)) {
             return new Decision(Outcome.FORBIDDEN, NO_RULE, null);
         }
@@ -159,6 +172,9 @@ public final class AccessGate {
             }
             if (path != null) {
                 request.put("path", path);
+            }
+            if (client != null) {
+                request.put("client", client);
             }
             OpaResult result = opaWasmService.evaluate(serviceId, opaRego, accessToken, true, request);
             if (result == null || !result.isAllowed()) {

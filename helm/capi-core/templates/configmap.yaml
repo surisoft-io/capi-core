@@ -20,6 +20,9 @@ stringData:
       publicEndpoint: {{ .Values.capi.publicEndpoint }}
       runningMode: {{ .Values.capi.runningMode }}
       adminPort: {{ .Values.service.adminPort }}
+      admin:
+        protected: {{ .Values.capi.admin.protected | default false }}
+        group: {{ .Values.capi.admin.group | default "" | quote }}
       reverseProxyHost: {{ .Values.capi.reverseProxyHost | quote }}
       blockedPaths: {{ .Values.capi.blockedPaths | default list | toJson }}
       rest:
@@ -27,6 +30,7 @@ stringData:
         port: {{ .Values.capi.rest.port }}
         listeningAddress: {{ .Values.capi.rest.listeningAddress }}
         contextPath: {{ .Values.capi.rest.contextPath }}
+        requireContextPath: {{ .Values.capi.rest.requireContextPath | default false }}
         connectionRequestTimeout: {{ .Values.capi.rest.connectionRequestTimeout }}
         requestTimeout: {{ .Values.capi.rest.requestTimeout }}
         responseTimeout: {{ .Values.capi.rest.responseTimeout }}
@@ -39,6 +43,7 @@ stringData:
         listeningAddress: {{ .Values.capi.websocket.listeningAddress }}
         contextPath: {{ .Values.capi.websocket.contextPath }}
         ioThreads: {{ .Values.capi.websocket.ioThreads }}
+        enforceOriginCheck: {{ .Values.capi.websocket.enforceOriginCheck | default false }}
       grpc:
         enabled: {{ .Values.capi.grpc.enabled }}
         port: {{ .Values.capi.grpc.port }}
