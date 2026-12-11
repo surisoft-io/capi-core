@@ -234,6 +234,10 @@ public class ServiceUtils {
             return true;
         }
 
+        if(didLastUpdateChange(existingService.getServiceMeta().getLastUpdate(), incomingService.getServiceMeta().getLastUpdate())) {
+            return true;
+        }
+
         // A policy change must rebuild the clients: REST, WebSocket, gRPC and WebDAV copy opa-rego at creation.
         if (!java.util.Objects.equals(existingService.getServiceMeta().getOpaRego(), incomingService.getServiceMeta().getOpaRego())) {
             return true;
@@ -260,6 +264,11 @@ public class ServiceUtils {
             return true;
         }
         return existingVersion != null && !existingVersion.equals(incomingVersion);
+    }
+
+    /** {@code last-update} is a reload signal like {@code version}: any change, set or unset included, counts. */
+    public boolean didLastUpdateChange(String existingLastUpdate, String incomingLastUpdate) {
+        return !java.util.Objects.equals(existingLastUpdate, incomingLastUpdate);
     }
 
     private boolean didSubscriptionGroupChange(String existingSubscriptionGroup, String incomingSubscriptionGroup) {

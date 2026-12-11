@@ -115,6 +115,54 @@ class ServiceUtilsTest {
     }
 
     @Test
+    void didServiceChange_lastUpdateChanged_returnsTrue() {
+        Service existing = createServiceWithMapping("svc", "dev", "host1", 8080);
+        Service incoming = createServiceWithMapping("svc", "dev", "host1", 8080);
+        existing.getServiceMeta().setLastUpdate("2026-12-10T10:00:00Z");
+        incoming.getServiceMeta().setLastUpdate("2026-12-10T11:00:00Z");
+        assertTrue(serviceUtils.didServiceChange(existing, incoming));
+    }
+
+    @Test
+    void didServiceChange_lastUpdateUnchanged_returnsFalse() {
+        Service existing = createServiceWithMapping("svc", "dev", "host1", 8080);
+        Service incoming = createServiceWithMapping("svc", "dev", "host1", 8080);
+        existing.getServiceMeta().setLastUpdate("1765360800");
+        incoming.getServiceMeta().setLastUpdate("1765360800");
+        assertFalse(serviceUtils.didServiceChange(existing, incoming));
+    }
+
+    @Test
+    void didServiceChange_lastUpdateSetOrRemoved_returnsTrue() {
+        Service existing = createServiceWithMapping("svc", "dev", "host1", 8080);
+        Service incoming = createServiceWithMapping("svc", "dev", "host1", 8080);
+        incoming.getServiceMeta().setLastUpdate("1765360800");
+        assertTrue(serviceUtils.didServiceChange(existing, incoming), "first set");
+        assertTrue(serviceUtils.didServiceChange(incoming, existing), "removed");
+    }
+
+    @Test
+    void didServiceChange_lastUpdateChangeAloneWithSameVersion_returnsTrue() {
+        // The point of last-update: a reload without touching version (which may be pinned to info.version).
+        Service existing = createServiceWithMapping("svc", "dev", "host1", 8080);
+        Service incoming = createServiceWithMapping("svc", "dev", "host1", 8080);
+        existing.getServiceMeta().setVersion("1.4.0");
+        incoming.getServiceMeta().setVersion("1.4.0");
+        existing.getServiceMeta().setLastUpdate("a");
+        incoming.getServiceMeta().setLastUpdate("b");
+        assertTrue(serviceUtils.didServiceChange(existing, incoming));
+    }
+
+    @Test
+    void didLastUpdateChange_comparesOpaqueValues() {
+        assertFalse(serviceUtils.didLastUpdateChange(null, null));
+        assertFalse(serviceUtils.didLastUpdateChange("x", "x"));
+        assertTrue(serviceUtils.didLastUpdateChange("x", "y"));
+        assertTrue(serviceUtils.didLastUpdateChange(null, "x"));
+        assertTrue(serviceUtils.didLastUpdateChange("x", null));
+    }
+
+    @Test
     void isMappingChanged_sameList_returnsFalse() {
         Mapping m = new Mapping();
         m.setHostname("host1");

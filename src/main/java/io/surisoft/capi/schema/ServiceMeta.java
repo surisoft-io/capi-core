@@ -92,6 +92,18 @@ public class ServiceMeta {
     @JsonProperty("version")
     private String version;
     /**
+     * A second "reload me" signal, independent of {@link #version}: when it changes, CAPI rebuilds
+     * the service and re-fetches its spec, exactly as for a {@code version} change. Lets owners push
+     * a metadata change without touching {@code version}, which {@code match-openapi-version} may tie
+     * to the spec's {@code info.version}.
+     * <p>
+     * Must be the same on every instance of the service (set once per deploy, not per pod): like
+     * other metadata it is read from the first instance Consul lists, so differing values would
+     * reload the service whenever that order changes.
+     */
+    @JsonProperty("last-update")
+    private String lastUpdate;
+    /**
      * Opt in to verifying that the fetched spec is the one this {@code version} announces:
      * the spec's {@code info.version} must equal {@link #version}. Guards the rolling-deploy
      * race where the first new pod bumps {@code version} but the load-balanced {@code open-api}
@@ -387,6 +399,14 @@ public class ServiceMeta {
 
     public void setVersion(String version) {
         this.version = version;
+    }
+
+    public String getLastUpdate() {
+        return lastUpdate;
+    }
+
+    public void setLastUpdate(String lastUpdate) {
+        this.lastUpdate = lastUpdate;
     }
 
     public boolean isMatchOpenApiVersion() {

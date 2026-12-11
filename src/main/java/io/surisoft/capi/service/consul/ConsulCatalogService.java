@@ -704,13 +704,18 @@ public class ConsulCatalogService {
                     ? p.oldSvc().getServiceMeta().getVersion() : null;
             String newVersion = p.newSvc().getServiceMeta() != null
                     ? p.newSvc().getServiceMeta().getVersion() : null;
+            String oldLastUpdate = p.oldSvc().getServiceMeta() != null
+                    ? p.oldSvc().getServiceMeta().getLastUpdate() : null;
+            String newLastUpdate = p.newSvc().getServiceMeta() != null
+                    ? p.newSvc().getServiceMeta().getLastUpdate() : null;
             // A `version` meta bump is the explicit "reload my API definition" signal from
             // service owners. It must force a re-fetch even when the endpoint URL is unchanged
             // — otherwise the cached spec goes stale forever (regressed in 627b6cb, which keyed
             // the reuse decision purely on the URL). Only reuse the cached spec when the URL is
-            // unchanged AND the version is unchanged.
+            // unchanged AND the version is unchanged. A `last-update` change is the same signal.
             if (Objects.equals(oldEndpoint, newEndpoint)
                     && !serviceUtils.didVersionChange(oldVersion, newVersion)
+                    && !serviceUtils.didLastUpdateChange(oldLastUpdate, newLastUpdate)
                     && p.oldSvc().getOpenAPI() != null) {
                 p.newSvc().setOpenAPI(p.oldSvc().getOpenAPI());
             } else {

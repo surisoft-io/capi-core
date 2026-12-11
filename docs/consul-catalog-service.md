@@ -185,7 +185,7 @@ For each incoming service, compare against the cached one (`serviceCache.peek(..
 - `serviceUtils.didServiceChange(cached, in)` returns true → `delta.changed` with both old and new references.
 - Otherwise → not in the delta (no-op for this cycle).
 
-`didServiceChange` checks the mapping list (size + membership), `secured`, `routeGroupFirst`, `version`, `subscriptionGroup`, and `openApiEndpoint` string equality. It does **not** compare parsed OpenAPI object trees.
+`didServiceChange` checks the mapping list (size + membership), `secured`, `routeGroupFirst`, `version`, `last-update`, `subscriptionGroup`, and `openApiEndpoint` string equality. It does **not** compare parsed OpenAPI object trees.
 
 #### §7.1 — cleanup-skip on partial failure
 
@@ -230,8 +230,8 @@ if (!failedFetches.isEmpty()) {
 
 - All `delta.added` — genuinely new services need a spec.
 - For each `delta.changed`:
-  - If the OpenAPI endpoint URL is unchanged **and** the `version` meta is unchanged **and** `oldSvc.getOpenAPI()` exists → copy the parsed spec from `oldSvc` to `newSvc`. No fetch.
-  - If the endpoint URL changed **or** the `version` meta was bumped → add to the fetch set. A `version` bump is the explicit "reload my definition" signal, so it must force a re-fetch even at the same URL; keying the decision purely on the URL (as `627b6cb` briefly did) leaves the cached spec stale forever.
+  - If the OpenAPI endpoint URL is unchanged **and** the `version` and `last-update` metas are unchanged **and** `oldSvc.getOpenAPI()` exists → copy the parsed spec from `oldSvc` to `newSvc`. No fetch.
+  - If the endpoint URL changed **or** the `version` meta was bumped **or** `last-update` changed → add to the fetch set. A `version` bump is the explicit "reload my definition" signal, so it must force a re-fetch even at the same URL; keying the decision purely on the URL (as `627b6cb` briefly did) leaves the cached spec stale forever.
 
 If the fetch set is empty, return `Set.of()` immediately. **Steady-state cycles with no changes do zero OpenAPI work.**
 

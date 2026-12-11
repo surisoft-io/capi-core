@@ -464,6 +464,7 @@ treated as a configuration mistake, not as evidence of staleness.
 | `keep-group` | `false` | When `true`, preserves the group segment in the path forwarded to the backend. |
 | `state` | `PUBLISHED` | Service state. Only `PUBLISHED` services are routed. Set to other values to disable without deregistering. |
 | `version` | — | **The explicit "reload me" signal.** Bump it and CAPI rebuilds this service's routes and re-fetches its OpenAPI spec, even when nothing else changed. Without a bump, CAPI keeps the cached definition — a same-URL spec change is *not* picked up on its own. |
+| `last-update` | — | **A second "reload me" signal, independent of `version`.** When its value changes, CAPI reloads the service exactly as for a `version` bump: it rebuilds the routes, applies the new metadata and re-fetches the OpenAPI spec. Use it to push a metadata change (for example `allowed-origins`) when `version` must stay as it is, such as when `match-openapi-version` ties it to the spec's `info.version`. The value is opaque; CAPI only checks whether it changed. **It must be the same on every instance of the service:** set it once per deploy, from the pipeline, never per pod. CAPI reads metadata from the first instance Consul lists, so instances with different values would reload the service whenever that order changes. |
 
 ### Security
 
@@ -476,7 +477,7 @@ treated as a configuration mistake, not as evidence of staleness.
 
 > **Read since 2.23.** This key was parsed off the service metadata but never consulted by any CORS
 > logic, so registrations that set it had no effect. It is now enforced. Remember that a change to it
-> only takes effect once the `version` meta is bumped, like any other metadata change.
+> only takes effect once the `version` (or `last-update`) meta changes, like any other metadata change.
 
 ### Throttling
 

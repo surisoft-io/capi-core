@@ -75,6 +75,9 @@
                 font: inherit; text-align: left; text-decoration: underline; text-underline-offset: 2px; }
   .flags { display: grid; grid-template-columns: max-content 1fr max-content; gap: 4px 16px; margin-bottom: 14px; font-size: 13px; }
   .flags .k { color: var(--muted); }
+  .flags .v { word-break: break-all; white-space: pre-wrap; }
+  .meta pre { margin: 6px 0 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg);
+              font: 12px ui-monospace, monospace; white-space: pre-wrap; word-break: break-all; max-height: 420px; overflow: auto; }
   .method { display: inline-block; min-width: 56px; font-weight: 700; }
   .close { float: right; }
   header.top { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; margin-bottom: 16px; }
@@ -283,6 +286,14 @@
     <h2 id="opsTitle" style="font-size:16px;margin:0 0 10px"></h2>
     <div class="summary" id="opsSummary"></div>
     <div class="flags" id="opsFlags"></div>
+    <details class="meta" id="opsMeta">
+      <summary id="opsMetaSummary">All metadata</summary>
+      <p class="hint">Everything this node has cached for the service — the values CAPI actually routes with, which
+        can differ from Consul until the service's <code>version</code> changes. Values that differ between nodes are
+        shown per value with how many nodes hold it.</p>
+      <div class="flags" id="opsMetaGrid"></div>
+      <div id="opsMetaRaw"></div>
+    </details>
     <p class="align" id="opsAlign"></p>
     <div class="filters">
       <label><input type="checkbox" id="opsOnlyDiff" style="flex:none"> Only operations that differ between nodes</label>
@@ -1311,6 +1322,87 @@ async function fetchObject(node, token, path) {
   }
 }
 
+// Every cached field of the service, flattened to dotted keys: serviceMeta first, then the rest of
+// the route (mappings, flags). The parsed spec is left out; the operations table covers it.
+function flattenService(service) {
+  const out = new Map();
+  const walk = (prefix, v) => {
+    if (v !== null && typeof v === "object" && !Array.isArray(v) && Object.keys(v).length) {
+      for (const k of Object.keys(v).sort()) walk(prefix ? `${prefix}.${k}` : k, v[k]);
+    } else {
+      out.set(prefix, v);
+    }
+  };
+  walk("serviceMeta", service.serviceMeta || {});
+  for (const k of Object.keys(service).sort()) {
+    if (k === "serviceMeta" || k === "openAPI" || k === "openApi") continue;
+    let v = service[k];
+    // Mappings arrive as a set in no stable order: sort them so equal sets compare equal.
+    if (Array.isArray(v)) v = v.map(x => JSON.stringify(x)).sort().map(x => JSON.parse(x));
+    walk(k, v);
+  }
+  return out;
+}
+
+function metaText(v) {
+  if (v === undefined) return "(absent)";
+  if (v === null) return "null";
+  return typeof v === "string" ? v : JSON.stringify(v);
+}
+
+// Anything outside printable ASCII in a string value: a non-breaking space, a zero-width character or a
+// stray line break pasted into Consul. CAPI trims plain spaces only, so these silently break matches
+// (an origin in allowed-origins, a group name).
+function hiddenChars(v) {
+  if (typeof v !== "string") return null;
+  const found = [...v].filter(ch => !/[\x20-\x7E]/.test(ch));
+  if (!found.length) return null;
+  return [...new Set(found)].map(ch => "U+" + ch.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")).join(", ");
+}
+
+function renderMetadata(ok) {
+  const flat = ok.map(p => ({ node: p.node, map: flattenService(p.service || { serviceMeta: p.meta }) }));
+  const keys = [...new Set(flat.flatMap(f => [...f.map.keys()]))]
+    .sort((a, b) => (a.startsWith("serviceMeta.") ? 0 : 1) - (b.startsWith("serviceMeta.") ? 0 : 1) || a.localeCompare(b));
+  let differing = 0;
+  const cells = [];
+  for (const key of keys) {
+    const values = flat.map(f => metaText(f.map.get(key)));
+    const distinct = [...new Set(values)];
+    if (distinct.length > 1) differing++;
+    const k = document.createElement("span"); k.className = "k mono"; k.textContent = key.replace(/^serviceMeta\./, "");
+    k.title = key;
+    const v = document.createElement("span"); v.className = "v mono" + (distinct.length > 1 ? " warn" : "");
+    v.textContent = distinct.length <= 1 ? (distinct[0] ?? "—")
+      : distinct.map(d => `${d}  ← ${flat.filter((f, i) => values[i] === d).map(f => f.node).join(", ")}`).join("\n");
+    const hidden = [...new Set(flat.map(f => hiddenChars(f.map.get(key))).filter(Boolean))];
+    if (hidden.length) {
+      const h = document.createElement("div"); h.className = "bad";
+      h.textContent = `contains hidden characters: ${hidden.join(", ")}`;
+      v.append(h);
+    }
+    const n = document.createElement("span");
+    const same = Math.max(...distinct.map(d => values.filter(x => x === d).length));
+    n.textContent = `${same}/${flat.length}`; n.className = distinct.length > 1 ? "warn" : "ok";
+    cells.push(k, v, n);
+  }
+  $("opsMetaGrid").replaceChildren(...cells);
+  $("opsMetaSummary").textContent = `All metadata · ${keys.length} fields` + (differing ? ` · ${differing} differ between nodes` : "");
+  $("opsMetaSummary").className = differing ? "warn" : "";
+
+  // The raw object per node, for copying or for fields the flat view makes hard to read.
+  $("opsMetaRaw").replaceChildren(...ok.map(p => {
+    const d = document.createElement("details");
+    const s = document.createElement("summary"); s.textContent = `Raw JSON · ${p.node}`;
+    const pre = document.createElement("pre");
+    const copy = { ...(p.service || { serviceMeta: p.meta }) };
+    delete copy.openAPI; delete copy.openApi;
+    pre.textContent = JSON.stringify(copy, null, 2);
+    d.append(s, pre);
+    return d;
+  }));
+}
+
 async function showOperations(routeId) {
   const token = await currentToken();
   const [a, b] = routeId.split(":");
@@ -1318,18 +1410,19 @@ async function showOperations(routeId) {
   $("ops").hidden = false;
   $("opsTitle").textContent = `Operations · ${routeId} · loading…`;
   $("opsTable").replaceChildren(); $("opsFlags").replaceChildren(); $("opsSummary").replaceChildren(); $("opsAlign").textContent = "";
+  $("opsMetaGrid").replaceChildren(); $("opsMetaRaw").replaceChildren(); $("opsMetaSummary").textContent = "All metadata";
   $("ops").scrollIntoView({ behavior: "smooth", block: "start" });
 
   const perNode = await Promise.all(nodes.map(async node => {
-    let meta = null, id = null, err = null;
+    let meta = null, service = null, id = null, err = null;
     for (const c of candidates) {
       const m = await fetchObject(node, token, `/info/routes/${c}`);
-      if (m.data) { meta = m.data.serviceMeta || {}; id = c; break; }
+      if (m.data) { meta = m.data.serviceMeta || {}; service = m.data; id = c; break; }
       err = m.error;
     }
     if (!meta) return { node, error: "service: " + err };
     const sp = await fetchObject(node, token, `/info/openapi/${id}`);
-    return { node, id, meta, spec: sp.data || null, specError: sp.data ? null : sp.error };
+    return { node, id, meta, service, spec: sp.data || null, specError: sp.data ? null : sp.error };
   }));
   opsState = { routeId, perNode };
   renderOperations();
@@ -1374,6 +1467,7 @@ function renderOperations() {
     flagCells.push(k, v, n);
   }
   $("opsFlags").replaceChildren(...flagCells);
+  renderMetadata(ok);
 
   // method+path -> node -> "spec security | gate"
   const byOp = new Map();
