@@ -90,6 +90,7 @@ public class AdminGateway implements AutoCloseable {
                 .addPrefixPath("/info/routes/", this::handleRouteById)
                 .addPrefixPath("/info/openapi/", this::handleOpenApi)
                 .addExactPath("/info/truststore", this::handleTruststore)
+                .addExactPath("/info/truststore/fetch", this::handleTruststoreFetch)
                 .addPrefixPath("/info/truststore/", this::handleTruststoreAlias)
                 .addExactPath("/info/wsroutes", this::handleWsRoutes)
                 .addExactPath("/info/webdavroutes", this::handleWebDavRoutes)
@@ -124,6 +125,7 @@ public class AdminGateway implements AutoCloseable {
             log.info("Stopping Admin Gateway on port {}", port);
             server.stop();
         }
+        fetchExecutor.shutdownNow();
     }
 
     @Override
@@ -202,6 +204,7 @@ public class AdminGateway implements AutoCloseable {
             links.put("openapi", Map.of("href", baseUrl + "/info/openapi/{serviceId}"));
             links.put("truststore", Map.of("href", baseUrl + "/info/truststore"));
             links.put("truststore-expired", Map.of("href", baseUrl + "/info/truststore?expired=true"));
+            links.put("truststore-fetch", Map.of("href", baseUrl + "/info/truststore/fetch", "method", "POST"));
             links.put("wsroutes", Map.of("href", baseUrl + "/info/wsroutes"));
             links.put("mcp", Map.of("href", baseUrl + "/info/mcp"));
             links.put("mcp-tools", Map.of("href", baseUrl + "/info/mcp/tools"));
@@ -497,6 +500,188 @@ public class AdminGateway implements AutoCloseable {
                 }
             });
         } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    /**
+     * Connect and handshake timeout for {@code /info/truststore/fetch}, each: 8 s at worst, under
+     * the 10 s the routes viewer's helpers wait, so a slow endpoint gets this endpoint's 502 rather
+     * than a helper timeout.
+     */
+    static final int FETCH_TIMEOUT_MS = 4000;
+
+    /**
+     * Runs the blocking handshake and the Consul write of {@code /info/truststore/fetch}, never on an
+     * Undertow thread. Small and bounded: a fetch is an operator action, and a full queue answers 503
+     * rather than letting callers pile connections up.
+     */
+    private final java.util.concurrent.ThreadPoolExecutor fetchExecutor = new java.util.concurrent.ThreadPoolExecutor(
+            2, 2, 0L, java.util.concurrent.TimeUnit.MILLISECONDS, new java.util.concurrent.ArrayBlockingQueue<>(8),
+            r -> {
+                Thread t = new Thread(r, "capi-truststore-fetch");
+                t.setDaemon(true);
+                return t;
+            });
+
+    /**
+     * {@code POST /info/truststore/fetch} — trust a certificate an endpoint presents, without
+     * downloading it by hand. Two steps, both POST:
+     * <ol>
+     *   <li>{@code {"url": "https://host:port"}} — CAPI connects from this node, reads the chain the
+     *       endpoint presents (handshake only, no HTTP request) and returns it: subject, issuer,
+     *       validity, SHA-256, the alias it would get and whether it is already trusted. Nothing
+     *       changes.</li>
+     *   <li>{@code {"url": "...", "sha256": "..."}} — CAPI fetches the chain again and adds the
+     *       certificate with that fingerprint, if the endpoint still presents it. The fingerprint is
+     *       the caller's confirmation that this is the right certificate (checked against the
+     *       endpoint's owner, a browser, ...): fetching and trusting in one step would trust whatever
+     *       answered, man-in-the-middle included, on every node.</li>
+     * </ol>
+     * The fingerprint also picks which certificate is trusted: the endpoint's own (narrow, redone on
+     * every renewal) or an issuing CA from the chain (trusts everything it signs).
+     *
+     * <p>A write like {@code PUT /info/truststore}: needs an authenticated listener, the trust store
+     * and the Consul KV store, and reaches every node through the KV sync.
+     */
+    private void handleTruststoreFetch(HttpServerExchange exchange) {
+        if (!"POST".equals(exchange.getRequestMethod().toString())) {
+            sendMethodNotAllowed(exchange, "POST", "Method " + exchange.getRequestMethod() + " not allowed on /info/truststore/fetch");
+            return;
+        }
+        // Preview included: it makes this node open connections to an address the caller chooses.
+        if (!requireProtectedListener(exchange)) {
+            return;
+        }
+        exchange.getResponseHeaders().put(Headers.CONTENT_TYPE, "application/json");
+        if (!capiConfiguration.getTrustStore().isEnabled()) {
+            sendJson(exchange, StatusCodes.NOT_FOUND, buildError(StatusCodes.NOT_FOUND, "Trust Store not enabled"));
+            return;
+        }
+        if (consulStore == null) {
+            sendJson(exchange, StatusCodes.NOT_FOUND, buildError(StatusCodes.NOT_FOUND, "Consul KV Store not configured"));
+            return;
+        }
+        // Non-blocking read; the handshake and the Consul write run on fetchExecutor.
+        exchange.getRequestReceiver().receiveFullString((ex, body) -> {
+            try {
+                ex.dispatch(fetchExecutor, () -> truststoreFetch(ex, body));
+            } catch (java.util.concurrent.RejectedExecutionException e) {
+                sendJson(ex, StatusCodes.SERVICE_UNAVAILABLE,
+                        buildError(StatusCodes.SERVICE_UNAVAILABLE, "Too many certificate fetches in progress, try again"));
+            }
+        }, java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    private void truststoreFetch(HttpServerExchange exchange, String body) {
+        String url;
+        String wanted = null;
+        boolean add;
+        try {
+            Map<?, ?> request = objectMapper.readValue(body == null || body.isBlank() ? "{}" : body, Map.class);
+            url = request.get("url") instanceof String u ? u : null;
+            Object sha = request.get("sha256");
+            add = sha != null;
+            if (add) {
+                wanted = sha instanceof String str ? io.surisoft.capi.utils.TlsChainFetcher.normalizeSha256(str) : null;
+                if (wanted == null) {
+                    sendJson(exchange, StatusCodes.BAD_REQUEST, buildError(StatusCodes.BAD_REQUEST,
+                            "sha256 must be the certificate's SHA-256 fingerprint (64 hex digits, colons optional)"));
+                    return;
+                }
+            }
+        } catch (Exception e) {
+            sendJson(exchange, StatusCodes.BAD_REQUEST, buildError(StatusCodes.BAD_REQUEST, "Request body must be JSON: {\"url\": \"https://host:port\"}"));
+            return;
+        }
+
+        io.surisoft.capi.utils.TlsChainFetcher.Target target;
+        try {
+            target = io.surisoft.capi.utils.TlsChainFetcher.parseTarget(url);
+        } catch (IllegalArgumentException e) {
+            sendJson(exchange, StatusCodes.BAD_REQUEST, buildError(StatusCodes.BAD_REQUEST, e.getMessage()));
+            return;
+        }
+
+        List<java.security.cert.X509Certificate> chain;
+        try {
+            chain = io.surisoft.capi.utils.TlsChainFetcher.fetch(target, FETCH_TIMEOUT_MS);
+        } catch (Exception e) {
+            String reason = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+            sendJson(exchange, StatusCodes.BAD_GATEWAY, buildError(StatusCodes.BAD_GATEWAY,
+                    "Could not read a certificate from " + target.host() + ":" + target.port() + ": " + reason));
+            return;
+        }
+
+        if (!add) {
+            Set<String> trusted = new HashSet<>();
+            java.security.cert.X509Certificate[] accepted = capiTrustManager != null ? capiTrustManager.getAcceptedIssuers() : null;
+            if (accepted != null) {
+                for (java.security.cert.X509Certificate c : accepted) {
+                    trusted.add(io.surisoft.capi.utils.TlsChainFetcher.sha256(c));
+                }
+            }
+            List<Map<String, Object>> certs = new ArrayList<>();
+            for (int i = 0; i < chain.size(); i++) {
+                java.security.cert.X509Certificate c = chain.get(i);
+                String fp = io.surisoft.capi.utils.TlsChainFetcher.sha256(c);
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("index", i);
+                m.put("subject", c.getSubjectX500Principal().getName());
+                m.put("issuer", c.getIssuerX500Principal().getName());
+                m.put("notBefore", c.getNotBefore().toInstant().toString());
+                m.put("notAfter", c.getNotAfter().toInstant().toString());
+                m.put("ca", io.surisoft.capi.utils.TlsChainFetcher.isCa(c));
+                m.put("selfSigned", c.getSubjectX500Principal().equals(c.getIssuerX500Principal()));
+                m.put("sha256", fp);
+                m.put("alias", ConsulStore.aliasFor(c));
+                m.put("alreadyTrusted", trusted.contains(fp));
+                m.put("pem", io.surisoft.capi.utils.TlsChainFetcher.toPem(c));
+                certs.add(m);
+            }
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("host", target.host());
+            out.put("port", target.port());
+            out.put("chain", certs);
+            out.put("next", "Nothing was added. Check the fingerprint of the certificate to trust, then POST again with \"sha256\".");
+            sendJson(exchange, StatusCodes.OK, out);
+            return;
+        }
+
+        java.security.cert.X509Certificate chosen = null;
+        for (java.security.cert.X509Certificate c : chain) {
+            if (wanted.equals(io.surisoft.capi.utils.TlsChainFetcher.sha256(c))) {
+                chosen = c;
+                break;
+            }
+        }
+        if (chosen == null) {
+            sendJson(exchange, StatusCodes.CONFLICT, buildError(StatusCodes.CONFLICT,
+                    target.host() + ":" + target.port() + " does not present a certificate with that SHA-256 now. "
+                            + "Preview again (POST without sha256) and compare."));
+            return;
+        }
+        String alias = ConsulStore.aliasFor(chosen);
+        String error = consulStore.addCertificate(io.surisoft.capi.utils.TlsChainFetcher.toPem(chosen));
+        if (error != null) {
+            sendJson(exchange, StatusCodes.CONFLICT, buildError(StatusCodes.CONFLICT, error));
+            return;
+        }
+        log.info("Trust store: added '{}' (SHA-256 {}) fetched from {}:{}", alias, wanted, target.host(), target.port());
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("message", "Certificate added to trust store; every node reloads it on its next KV sync");
+        out.put("alias", alias);
+        out.put("subject", chosen.getSubjectX500Principal().getName());
+        out.put("sha256", wanted);
+        sendJson(exchange, StatusCodes.OK, out);
+    }
+
+    private void sendJson(HttpServerExchange exchange, int status, Object body) {
+        try {
+            exchange.getResponseHeaders().put(Headers.CONTENT_TYPE, "application/json");
+            exchange.setStatusCode(status);
+            exchange.getResponseSender().send(objectMapper.writeValueAsString(body));
+        } catch (JsonProcessingException e) {
             throw new RuntimeException(e);
         }
     }

@@ -275,6 +275,21 @@ public class ConsulStore {
         log.debug("Rebuilt {} gRPC client handler(s) with new XnioSsl", count);
     }
 
+    /**
+     * The alias a certificate is stored under: its CN, lower-cased, with anything outside
+     * {@code [a-z0-9._-]} replaced by {@code _}; the whole subject when it has no CN.
+     */
+    public static String aliasFor(X509Certificate cert) {
+        String alias = cert.getSubjectX500Principal().getName();
+        if (alias.contains("CN=")) {
+            alias = alias.substring(alias.indexOf("CN=") + 3);
+            if (alias.contains(",")) {
+                alias = alias.substring(0, alias.indexOf(","));
+            }
+        }
+        return alias.toLowerCase().replaceAll("[^a-z0-9._-]", "_");
+    }
+
     public synchronized String addCertificate(String pem) {
         try {
             // Parse PEM into X509Certificate
@@ -292,15 +307,7 @@ public class ConsulStore {
                 keyStore.load(null, capiTrustStorePassword.toCharArray());
             }
 
-            // Use CN as alias, fallback to serial number
-            String alias = cert.getSubjectX500Principal().getName();
-            if (alias.contains("CN=")) {
-                alias = alias.substring(alias.indexOf("CN=") + 3);
-                if (alias.contains(",")) {
-                    alias = alias.substring(0, alias.indexOf(","));
-                }
-            }
-            alias = alias.toLowerCase().replaceAll("[^a-z0-9._-]", "_");
+            String alias = aliasFor(cert);
 
             if (keyStore.containsAlias(alias)) {
                 return "Certificate with alias '" + alias + "' already exists in trust store";

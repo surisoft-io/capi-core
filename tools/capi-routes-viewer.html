@@ -76,6 +76,18 @@
   .flags { display: grid; grid-template-columns: max-content 1fr max-content; gap: 4px 16px; margin-bottom: 14px; font-size: 13px; }
   .flags .k { color: var(--muted); }
   .flags .v { word-break: break-all; white-space: pre-wrap; }
+  #trustDialog { max-width: 720px; width: calc(100vw - 32px); }
+  .chain { display: flex; flex-direction: column; gap: 8px; margin: 10px 0; }
+  .chain label { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; font-weight: 400; margin: 0;
+                 border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; cursor: pointer; }
+  .chain label:has(input:checked) { border-color: var(--accent); }
+  .chain input { grid-row: span 4; margin-top: 3px; flex: none; }
+  .chain .fp { font: 12px ui-monospace, monospace; word-break: break-all; }
+  .chain .sub { color: var(--muted); font-size: 12px; }
+  .spark { display: inline-flex; align-items: flex-end; gap: 1px; height: 18px; vertical-align: middle; }
+  .spark i { display: block; width: 4px; background: var(--bad); border-radius: 1px; min-height: 1px; opacity: .8; }
+  .spark i.z { background: var(--line); }
+  td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .meta pre { margin: 6px 0 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg);
               font: 12px ui-monospace, monospace; white-space: pre-wrap; word-break: break-all; max-height: 420px; overflow: auto; }
   .method { display: inline-block; min-width: 56px; font-weight: 700; }
@@ -132,6 +144,8 @@
   .ni td.k { color: var(--muted); white-space: nowrap; }
   .ni tr.group td { font-weight: 600; color: var(--text); padding-top: 14px; border-bottom: 1px solid var(--line); }
   .ni .info { color: var(--muted); }
+  #blocked .info { color: var(--muted); }
+  #blocked select { padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); font: inherit; }
   .inst-tools { display: flex; gap: 6px; margin-left: auto; }
   .tabs-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 </style>
@@ -223,6 +237,7 @@
       <button id="runDav">WebDAV routes</button>
       <button id="runInvalid">Invalid services</button>
       <button id="runTrust">Truststore</button>
+      <button id="runBlocked">Blocked paths</button>
     </div>
   </section>
 
@@ -248,6 +263,27 @@
     </form>
   </dialog>
 
+  <dialog id="trustDialog">
+    <form method="dialog" id="trustForm">
+      <h2 id="trustTitle">Trust a certificate</h2>
+      <p class="hint" id="trustVia" style="margin-top:0"></p>
+      <div class="msg" id="trustMsg"></div>
+      <div class="chain" id="trustChain"></div>
+      <div id="trustConfirmBox" hidden>
+        <p class="hint">The node read this chain over the network. If anything sat between it and the endpoint, this is
+          that thing's certificate, and adding it trusts it on <b>every</b> node. Compare the SHA-256 with one from a source
+          you trust (the endpoint's owner, or a browser on another network) before adding.
+          The endpoint's own certificate trusts only that endpoint and must be added again when it is renewed; an issuing CA
+          trusts everything it signs — never pick a public CA.</p>
+        <label style="font-weight:400"><input type="checkbox" id="trustChecked" style="flex:none"> I checked the SHA-256 of the selected certificate</label>
+      </div>
+      <div class="actions">
+        <button type="button" id="trustCancel">Close</button>
+        <button class="primary" type="button" id="trustAdd" disabled>Add to truststore</button>
+      </div>
+    </form>
+  </dialog>
+
   <section id="nodeInfo" class="ni" hidden>
     <h2 style="font-size:16px;margin:0 0 10px">Node info</h2>
     <p class="align" id="niAlign"></p>
@@ -256,6 +292,28 @@
     </div>
     <div class="scroll"><table id="niTable"></table></div>
     <div class="hint">From each node's <span class="mono">/info/capi</span> and <span class="mono">/info/health</span>. A value in amber differs from most nodes. Start time and uptime are shown, not compared.</div>
+  </section>
+
+  <section id="blocked" hidden>
+    <button class="close" id="blockedClose">Stop</button>
+    <h2 style="font-size:16px;margin:0 0 10px">Blocked paths <span class="hint" id="blockedLive" style="font-weight:400"></span></h2>
+    <div class="summary" id="blockedSummary"></div>
+    <p class="align" id="blockedAlign"></p>
+    <div class="filters">
+      <input id="blockedFilter" placeholder="Filter by rule, listener or service" style="flex:1 1 240px">
+      <label>Every
+        <select id="blockedEvery" style="flex:none">
+          <option value="5">5 s</option><option value="10" selected>10 s</option><option value="30">30 s</option><option value="60">60 s</option>
+        </select>
+      </label>
+      <label><input type="checkbox" id="blockedOnlyActive" style="flex:none"> Only rows with hits since opening</label>
+    </div>
+    <div class="scroll"><table id="blockedTable"></table></div>
+    <div class="hint">From each node's <span class="mono">/info/metrics</span>, counter <span class="mono">capi_blocked_requests_total</span>
+      (requests refused by <span class="mono">capi.blockedPaths</span>; the caller got a plain 404). <b>Since start</b> is the node's counter,
+      reset when the node restarts. <b>Since opening</b> and the bars are counted by this page while the view is open, one bar per poll.
+      A rule appears only after its first hit on some node; <span class="mono">unrouted</span> means the path matched no service.
+      Each poll downloads the node's full metrics page, so the view only polls while it is open.</div>
   </section>
 
   <section id="results" hidden>
@@ -352,6 +410,8 @@ function resetResults() {
   $("results").hidden = true;
   $("ops").hidden = true; opsState = null;
   $("nodeInfo").hidden = true; nodeInfo = null;
+  stopBlocked();
+  setActiveButton("run");
   tsMessage("");
 }
 
@@ -608,7 +668,7 @@ const VIEWS = {
     path: "/info/invalid-services",
     button: "Invalid services",
     noun: ["invalid service", "invalid services"],
-    headers: ["Service", "Reason", "Invalid on"],
+    headers: ["Service", "Reason", "Invalid on", ""],
     key: item => item.serviceId,
     value: item => `${item.reason || "?"}: ${item.detail || ""}`.trim(),
     detail: item => [item.openApiEndpoint && "spec: " + item.openApiEndpoint, item.detectedAt && "since: " + item.detectedAt]
@@ -617,6 +677,7 @@ const VIEWS = {
     nodesClass: r => r.missing ? "warn" : "bad",
     missingTitle: "Routed normally on:",
     empty: "No invalid services.",
+    actionCell: r => trustCell(r),
   },
   truststore: {
     path: "/info/truststore",
@@ -651,6 +712,12 @@ function accessRules(secured, group, rego) {
   return parts.length ? parts.join(" · ") : "open";
 }
 
+// The highlighted toolbar button follows the open view. Before any view is opened, List routes is
+// highlighted as the suggested first step.
+function setActiveButton(id) {
+  for (const b of ["runInfo", "run", "runWs", "runDav", "runInvalid", "runTrust", "runBlocked"]) $(b).classList.toggle("primary", b === id);
+}
+
 async function fetchNode(node, token, path, extract) {
   const started = performance.now();
   try {
@@ -679,6 +746,7 @@ async function run(which) {
   view = which;
   const cfg = VIEWS[which];
   const btn = { routes: $("run"), ws: $("runWs"), webdav: $("runDav"), invalid: $("runInvalid"), truststore: $("runTrust") }[which];
+  setActiveButton(btn.id);
   btn.disabled = true; btn.textContent = "Loading…";
   const token = await currentToken();
   resultsByView[which] = await Promise.all(nodes.map(n => fetchNode(n, token, cfg.path, cfg.extract)));
@@ -692,6 +760,7 @@ function render() {
   if (!results) return;
   $("results").hidden = false;
   $("nodeInfo").hidden = true;
+  stopBlocked();
   $("viewTitle").textContent = cfg.title || (cfg.button === "List routes" ? "Routes" : "Invalid services");
   $("tsTools").hidden = view !== "truststore";
   const ok = results.filter(r => r.items);
@@ -870,6 +939,7 @@ const NI_GROUPS = [
 
 async function runNodeInfo() {
   const btn = $("runInfo");
+  setActiveButton("runInfo");
   btn.disabled = true; btn.textContent = "Loading…";
   propagation++;
   const token = await currentToken();
@@ -879,6 +949,7 @@ async function runNodeInfo() {
   }));
   btn.disabled = false; btn.textContent = "Node info";
   $("results").hidden = true; $("ops").hidden = true;
+  stopBlocked();
   renderNodeInfo();
 }
 
@@ -983,7 +1054,7 @@ $("runInfo").onclick = runNodeInfo;
 // regions from the data, which still holds the real values.
 let masked = true;
 const MASKED_REGIONS = ["#instTabs", "#chips", "#draftChips", "#discFound", "#discMsg", "#instMsg", "#instErr",
-                        "#authErr", "#authBox", "#nodeInfo", "#results", "#ops", "#tsVia"].join(",");
+                        "#authErr", "#authBox", "#nodeInfo", "#results", "#ops", "#tsVia", "#blocked", "#trustDialog"].join(",");
 const ADDRESS_INPUTS = ["node", "discConsul", "issuer"];
 const HIDDEN = "•••";
 const FILE_EXT = /^(gz|tgz|tar|zip|json|ya?ml|pem|crt|cer|der|key|jks|p12|js|html?|py|md|txt|xml|wasm|rego|log|sh|jar)$/i;
@@ -1085,6 +1156,7 @@ function rerenderAll() {
   if (resultsByView[view]) render();
   renderNodeInfo();
   renderOperations();
+  renderBlocked();
   renderAuth();
   renderDraft();
   renderFound();
@@ -1663,6 +1735,315 @@ renderAuth();
 
 $("add").onclick = addNode;
 $("node").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); addNode(); } });
+
+// ---------------------------------------------------------------- blocked paths (live)
+// Polls /info/metrics on every node and keeps only capi_blocked_requests_total. Prometheus counters
+// are totals since the node started; this page turns them into per-poll deltas, so "since opening"
+// and the bars are local to this view. A counter that went down means the node restarted: its new
+// value is then the delta.
+const BLOCKED_METRIC = "capi_blocked_requests_total";
+const BLOCKED_BARS = 30;
+let blocked = null;      // { gen, polls, lastAt, nodes: [{node, error, totals: Map}], rows: Map<key, row> }
+let blockedGen = 0;
+let blockedTimer = null;
+
+function parsePromLabels(text) {
+  const labels = {};
+  const re = /([A-Za-z_][A-Za-z0-9_]*)="((?:[^"\\]|\\.)*)"/g;
+  let m;
+  while ((m = re.exec(text))) {
+    labels[m[1]] = m[2].replace(/\\(.)/g, (_, c) => c === "n" ? "\n" : c);
+  }
+  return labels;
+}
+
+// Map "listener\u0000rule\u0000service" -> count, for one node's scrape.
+function parseBlocked(text) {
+  const out = new Map();
+  for (const line of String(text).split("\n")) {
+    if (!line.startsWith(BLOCKED_METRIC + "{")) continue;
+    const close = line.lastIndexOf("}");
+    if (close < 0) continue;
+    const l = parsePromLabels(line.slice(BLOCKED_METRIC.length + 1, close));
+    const value = Number(line.slice(close + 1).trim().split(/\s+/)[0]);
+    if (!Number.isFinite(value)) continue;
+    const key = [l.listener || "?", l.rule || "?", l.service || "?"].join("\u0000");
+    out.set(key, (out.get(key) || 0) + value);
+  }
+  return out;
+}
+
+async function fetchMetricsText(node, token) {
+  try {
+    const res = await fetch("/proxy", { method: "POST", headers: { "Content-Type": "application/json" },
+                                        body: JSON.stringify({ node, token, path: "/info/metrics" }) });
+    const body = await res.json();
+    if (body.error) return { error: body.error };
+    if (body.status !== 200) return { error: `HTTP ${body.status}: ${String(body.body).slice(0, 200)}` };
+    return { text: body.body };
+  } catch (e) {
+    return { error: "Local helper unreachable: " + e.message };
+  }
+}
+
+function stopBlocked() {
+  blockedGen++;
+  if (blockedTimer) { clearTimeout(blockedTimer); blockedTimer = null; }
+  $("blocked").hidden = true;
+  blocked = null;
+  $("runBlocked").textContent = "Blocked paths";
+}
+
+async function startBlocked() {
+  stopBlocked();
+  propagation++;
+  $("results").hidden = true; $("ops").hidden = true; $("nodeInfo").hidden = true;
+  const gen = blockedGen;
+  blocked = { gen, polls: 0, lastAt: null, nodes: nodes.map(node => ({ node, error: null, totals: null })), rows: new Map() };
+  $("blocked").hidden = false;
+  $("runBlocked").textContent = "Blocked paths (live)";
+  setActiveButton("runBlocked");
+  renderBlocked();
+  pollBlocked(gen);
+}
+
+async function pollBlocked(gen) {
+  if (gen !== blockedGen || !blocked) return;
+  const token = await currentToken();
+  const scrapes = await Promise.all(blocked.nodes.map(n => fetchMetricsText(n.node, token)));
+  if (gen !== blockedGen || !blocked) return;
+  const first = blocked.polls === 0;
+  const pollDelta = new Map();   // key -> delta summed over nodes, this poll
+  scrapes.forEach((s, i) => {
+    const n = blocked.nodes[i];
+    if (s.error) { n.error = s.error; return; }
+    n.error = null;
+    const now = parseBlocked(s.text);
+    for (const [key, value] of now) {
+      const row = blocked.rows.get(key) || { key, perNode: new Map(), sinceOpen: 0, bars: [] };
+      blocked.rows.set(key, row);
+      row.perNode.set(n.node, value);
+      if (!first && n.totals) {
+        const before = n.totals.get(key) || 0;
+        const d = value >= before ? value - before : value;   // went down: the node restarted
+        if (d > 0) pollDelta.set(key, (pollDelta.get(key) || 0) + d);
+      }
+    }
+    n.totals = now;
+  });
+  if (!first) {
+    for (const row of blocked.rows.values()) {
+      const d = pollDelta.get(row.key) || 0;
+      row.sinceOpen += d;
+      row.bars.push(d);
+      if (row.bars.length > BLOCKED_BARS) row.bars.shift();
+    }
+  }
+  blocked.polls++;
+  blocked.lastAt = new Date();
+  blocked.lastDelta = [...pollDelta.values()].reduce((a, b) => a + b, 0);
+  renderBlocked();
+  const every = Number($("blockedEvery").value) * 1000;
+  blockedTimer = setTimeout(() => pollBlocked(gen), every);
+}
+
+function renderBlocked() {
+  if (!blocked) return;
+  const total = row => [...row.perNode.values()].reduce((a, b) => a + b, 0);
+  const filter = $("blockedFilter").value.trim().toLowerCase();
+  const onlyActive = $("blockedOnlyActive").checked;
+  const rows = [...blocked.rows.values()]
+    .filter(r => !filter || r.key.toLowerCase().includes(filter))
+    .filter(r => !onlyActive || r.sinceOpen > 0)
+    .sort((a, b) => b.sinceOpen - a.sinceOpen || total(b) - total(a) || a.key.localeCompare(b.key));
+
+  $("blockedSummary").replaceChildren(...blocked.nodes.map(n => {
+    const d = document.createElement("div"); d.className = "node";
+    const b = document.createElement("b"); b.textContent = n.node.replace(/^https?:\/\//, ""); b.title = n.node;
+    const st = document.createElement("div");
+    if (n.error) { st.className = "bad"; st.textContent = n.error; }
+    else if (!n.totals) { st.className = "info"; st.textContent = "waiting…"; }
+    else {
+      const sum = [...n.totals.values()].reduce((a, c) => a + c, 0);
+      st.className = sum ? "warn" : "ok";
+      st.textContent = `${sum} blocked since start`;
+    }
+    d.append(b, st);
+    return d;
+  }));
+
+  const head = document.createElement("tr");
+  for (const [t, cls] of [["Rule", ""], ["Listener", ""], ["Service", ""], ...blocked.nodes.map(n => [n.node.replace(/^https?:\/\//, ""), "num node-col"]),
+                          ["Since start", "num"], ["Since opening", "num"], [`Last ${BLOCKED_BARS} polls`, ""]]) {
+    const th = document.createElement("th"); th.textContent = t; if (cls) th.className = cls; head.append(th);
+  }
+  const body = rows.map(r => {
+    const [listener, rule, service] = r.key.split("\u0000");
+    const tr = document.createElement("tr");
+    const cell = (text, cls) => { const td = document.createElement("td"); td.textContent = text; if (cls) td.className = cls; tr.append(td); return td; };
+    cell(rule, "mono"); cell(listener); cell(service, service === "unrouted" ? "mono info" : "mono");
+    for (const n of blocked.nodes) {
+      const v = r.perNode.get(n.node);
+      cell(v === undefined ? (n.error ? "?" : "0") : String(v), "num");
+    }
+    cell(String(total(r)), "num");
+    cell(String(r.sinceOpen), "num" + (r.sinceOpen ? " bad" : ""));
+    const td = document.createElement("td");
+    const spark = document.createElement("span"); spark.className = "spark";
+    const max = Math.max(1, ...r.bars);
+    for (const v of r.bars) {
+      const i = document.createElement("i");
+      if (!v) i.className = "z";
+      i.style.height = (v ? Math.max(3, Math.round(18 * v / max)) : 1) + "px";
+      i.title = String(v);
+      spark.append(i);
+    }
+    td.append(spark); tr.append(td);
+    return tr;
+  });
+  if (!body.length) {
+    const tr = document.createElement("tr"); const td = document.createElement("td");
+    td.colSpan = blocked.nodes.length + 6; td.className = "info";
+    td.textContent = blocked.polls === 0 ? "Loading…"
+      : blocked.rows.size ? "No rows match." : "No blocked requests on any node since it started (or capi.blockedPaths is not set).";
+    tr.append(td); body.push(tr);
+  }
+  $("blockedTable").replaceChildren(head, ...body);
+
+  const answered = blocked.nodes.filter(n => n.totals && !n.error).length;
+  const sinceOpen = [...blocked.rows.values()].reduce((a, r) => a + r.sinceOpen, 0);
+  $("blockedAlign").className = "align " + (sinceOpen ? "warn" : "ok");
+  $("blockedAlign").textContent = blocked.polls === 0 ? "" : [
+    `${sinceOpen} blocked since opening`,
+    blocked.polls > 1 && `${blocked.lastDelta} in the last poll`,
+    `${answered}/${blocked.nodes.length} nodes answering`,
+  ].filter(Boolean).join(" · ");
+  $("blockedLive").textContent = blocked.lastAt ? `· live, updated ${blocked.lastAt.toLocaleTimeString()}` : "";
+}
+
+$("runBlocked").onclick = startBlocked;
+$("blockedClose").onclick = () => { stopBlocked(); setActiveButton("run"); };
+$("blockedFilter").oninput = renderBlocked;
+$("blockedOnlyActive").onchange = renderBlocked;
+$("blockedEvery").onchange = () => {
+  if (!blocked) return;
+  if (blockedTimer) clearTimeout(blockedTimer);
+  const gen = blockedGen;
+  blockedTimer = setTimeout(() => pollBlocked(gen), Number($("blockedEvery").value) * 1000);
+};
+
+// ---------------------------------------------------------------- trust an endpoint's certificate
+// For an invalid service whose spec fetch failed certificate validation (PKIX), one of the failing
+// nodes fetches the endpoint's chain (POST /info/truststore/fetch, nothing added), the user picks a
+// certificate and confirms its fingerprint, and the node adds exactly that certificate. The node
+// connects, not this machine: the point is endpoints only the nodes can reach.
+const PKIX = /PKIX path building failed|unable to find valid certification path/i;
+let trust = null;   // { node, url, chain, selected }
+
+function trustCell(r) {
+  const td = document.createElement("td");
+  for (const [node, v] of r.perNode) {
+    const item = v.item || {};
+    const url = item.openApiEndpoint;
+    if (PKIX.test(String(item.detail || "")) && /^https:\/\//i.test(String(url || ""))) {
+      const b = document.createElement("button");
+      b.textContent = "Trust certificate…";
+      b.title = "Read the certificate this endpoint presents, from " + node;
+      b.onclick = () => openTrust(node, url);
+      td.append(b);
+      break;
+    }
+  }
+  return td;
+}
+
+async function postFetch(node, body) {
+  try {
+    const res = await fetch("/proxy", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ node, token: await currentToken(), path: "/info/truststore/fetch", method: "POST", body: JSON.stringify(body) }) });
+    const out = await res.json();
+    if (out.error) return { error: out.error };
+    let data = null;
+    try { data = JSON.parse(out.body); } catch { /* not JSON */ }
+    // Before the endpoint existed, /info/truststore/fetch fell under DELETE /info/truststore/{alias}.
+    if (out.status === 405 || out.status === 404 && !/not (enabled|configured)/i.test(String(out.body))) {
+      return { error: `This node's CAPI does not support fetching certificates yet (HTTP ${out.status}); it needs a release newer than 2.25.9.` };
+    }
+    if (out.status !== 200) {
+      const msg = data && (data.errorMessage || data.message || data.error) || String(out.body).slice(0, 300);
+      return { error: `HTTP ${out.status}: ${msg}` };
+    }
+    return { data };
+  } catch (e) {
+    return { error: "Local helper unreachable: " + e.message };
+  }
+}
+
+function trustMessage(text, cls) { $("trustMsg").className = "msg " + (cls || ""); $("trustMsg").textContent = text; }
+
+async function openTrust(node, url) {
+  trust = { node, url, chain: null, selected: null };
+  $("trustTitle").textContent = "Trust a certificate";
+  $("trustVia").textContent = `${url} · read by ${node}`;
+  $("trustChain").replaceChildren();
+  $("trustConfirmBox").hidden = true;
+  $("trustChecked").checked = false;
+  $("trustAdd").disabled = true;
+  trustMessage("Reading the certificate chain…", "warn");
+  $("trustDialog").showModal();
+  const mine = trust;
+  const r = await postFetch(node, { url });
+  if (trust !== mine) return;
+  if (r.error) { trustMessage(r.error, "bad"); return; }
+  trust.chain = r.data.chain || [];
+  trustMessage(`${trust.chain.length} certificate${trust.chain.length === 1 ? "" : "s"} presented by ${r.data.host}:${r.data.port}. Nothing has been added. Pick the one to trust.`, "");
+  renderTrust();
+}
+
+function renderTrust() {
+  if (!trust || !trust.chain) return;
+  $("trustChain").replaceChildren(...trust.chain.map(c => {
+    const label = document.createElement("label");
+    const radio = document.createElement("input");
+    radio.type = "radio"; radio.name = "trustPick"; radio.value = c.sha256;
+    radio.checked = trust.selected === c.sha256;
+    radio.disabled = !!c.alreadyTrusted;
+    radio.onchange = () => { trust.selected = c.sha256; $("trustChecked").checked = false; updateTrustAdd(); };
+    const title = document.createElement("b");
+    const kind = c.index === 0 ? "endpoint certificate" : (c.ca ? "CA" : "certificate");
+    title.textContent = `${c.subject}  ·  ${kind}${c.selfSigned ? ", self-signed" : ""}`;
+    const issuer = document.createElement("div"); issuer.className = "sub";
+    issuer.textContent = `issued by ${c.issuer} · valid until ${fmtDate(c.notAfter)} · alias ${c.alias}`;
+    const fp = document.createElement("div"); fp.className = "fp"; fp.textContent = "SHA-256 " + c.sha256;
+    const state = document.createElement("div"); state.className = c.alreadyTrusted ? "sub ok" : "sub";
+    state.textContent = c.alreadyTrusted ? "Already in the truststore" : "";
+    label.append(radio, title, issuer, fp, state);
+    return label;
+  }));
+  $("trustConfirmBox").hidden = false;
+  updateTrustAdd();
+}
+
+function updateTrustAdd() {
+  $("trustAdd").disabled = !(trust && trust.selected && $("trustChecked").checked);
+}
+
+async function addTrusted() {
+  if (!trust || !trust.selected) return;
+  const btn = $("trustAdd");
+  btn.disabled = true; btn.textContent = "Adding…";
+  const r = await postFetch(trust.node, { url: trust.url, sha256: trust.selected });
+  btn.textContent = "Add to truststore";
+  if (r.error) { trustMessage(r.error, "bad"); updateTrustAdd(); return; }
+  trust.chain = null;
+  $("trustChain").replaceChildren(); $("trustConfirmBox").hidden = true;
+  trustMessage(`Added as "${r.data.alias}". Every node reloads the truststore on its next Consul KV sync, and the service is retried on its next discovery cycle. Run Invalid services again in a minute.`, "ok");
+}
+
+$("trustChecked").onchange = updateTrustAdd;
+$("trustAdd").onclick = addTrusted;
+$("trustCancel").onclick = () => { trust = null; $("trustDialog").close(); };
+$("trustDialog").addEventListener("close", () => { trust = null; });
 $("run").onclick = () => run("routes");
 $("runInvalid").onclick = () => run("invalid");
 $("runWs").onclick = () => run("ws");

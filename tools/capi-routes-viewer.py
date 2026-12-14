@@ -33,10 +33,14 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ALLOWED_PATHS = ("/info/routes", "/info/invalid-services", "/info/truststore", "/info/capi", "/info/health",
-                 "/info/wsroutes", "/info/webdavroutes")
+                 "/info/wsroutes", "/info/webdavroutes", "/info/metrics")
 # Per-service detail: the cached service (meta) and the spec CAPI loaded for it.
 SERVICE_PATH = re.compile(r"^/info/(routes|openapi)/[A-Za-z0-9._~-]+:[A-Za-z0-9._~-]+$")
 TRUSTSTORE = "/info/truststore"
+# Fetch an endpoint's certificate chain from a CAPI node, and add one certificate by fingerprint.
+TRUSTSTORE_FETCH = "/info/truststore/fetch"
+MAX_FETCH_BODY = 2 * 1024
+SHA256 = re.compile(r"^[0-9A-Fa-f]{64}$")
 # One percent-encoded alias (encodeURIComponent output); checked again after decoding.
 TRUSTSTORE_ALIAS = re.compile(r"^/info/truststore/[A-Za-z0-9._~%!'()*-]+$")
 MAX_PEM = 16 * 1024
@@ -59,7 +63,29 @@ def allowed(method, path, body):
         if alias in (".", "..") or any(c in alias for c in "/\\") or any(ord(c) < 32 or ord(c) == 127 for c in alias):
             return "Invalid alias"
         return None
+    if method == "POST":
+        if path != TRUSTSTORE_FETCH:
+            return "POST is only allowed on /info/truststore/fetch"
+        return None if fetch_body_ok(body) else \
+            'POST body must be {"url": "https://..."} with an optional "sha256" fingerprint'
     return "Method not allowed"
+
+
+def fetch_body_ok(body):
+    """{"url": "https://..."} plus an optional "sha256" of hex and colons; nothing else."""
+    if not body or len(body) > MAX_FETCH_BODY:
+        return False
+    try:
+        req = json.loads(body)
+    except ValueError:
+        return False
+    if not isinstance(req, dict) or set(req) - {"url", "sha256"}:
+        return False
+    url = req.get("url")
+    if not isinstance(url, str) or not url.startswith("https://") or len(url) > 1024:
+        return False
+    sha = req.get("sha256")
+    return sha is None or (isinstance(sha, str) and bool(SHA256.match(sha.replace(":", ""))))
 PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "capi-routes-viewer.html")
 MAX_BODY = 64 * 1024
 
@@ -177,6 +203,9 @@ def make_handler(ssl_context, timeout):
             if method == "PUT":
                 data = body.encode("utf-8")
                 headers["Content-Type"] = "application/x-pem-file"
+            elif method == "POST":
+                data = body.encode("utf-8")
+                headers["Content-Type"] = "application/json"
             if method != "GET":
                 self.log_message("%s %s%s", method, parsed.netloc, path)
             try:

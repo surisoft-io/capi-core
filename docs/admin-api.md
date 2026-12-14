@@ -22,6 +22,7 @@ Returns links to all available admin endpoints:
     "openapi": { "href": "http://localhost:8381/info/openapi/{serviceId}" },
     "truststore": { "href": "http://localhost:8381/info/truststore" },
     "truststore-expired": { "href": "http://localhost:8381/info/truststore?expired=true" },
+    "truststore-fetch": { "href": "http://localhost:8381/info/truststore/fetch", "method": "POST" },
     "spec-compliance": { "href": "http://localhost:8381/info/spec-compliance" },
     "wsroutes": { "href": "http://localhost:8381/info/wsroutes" },
     "mcp": { "href": "http://localhost:8381/info/mcp" },
@@ -330,7 +331,80 @@ unauthenticated caller may do. Reads (`GET /info/truststore`) are unaffected.
 
 Both `PUT` and `DELETE` write the updated JKS to Consul KV (`capi-trust-store`). Every CAPI instance picks the change up on its next KV poll, which rebuilds the `SSLContext`, the `CapiTrustManager` and the REST/WebSocket/gRPC client handlers — so the change is cluster-wide, not local to the node you called. They require the Consul KV store to be configured; with `trustStore.enabled` off, or no KV store, both return `404`.
 
-`/info/truststore` accepts `GET` and `PUT` only, and `/info/truststore/{alias}` accepts `DELETE` only; anything else returns `405` with an `Allow` header.
+#### Fetch a certificate from an endpoint
+
+When only the CAPI nodes can reach a backend, downloading its certificate by hand means going
+through a node. `POST /info/truststore/fetch` lets the node do it: it connects to the endpoint,
+reads the certificate chain from the TLS handshake (no HTTP request is sent) and, once you confirm
+the certificate, adds it. It takes two calls.
+
+**1. Preview.** Send the endpoint. Nothing is added.
+
+```bash
+curl -X POST http://localhost:8381/info/truststore/fetch \
+     -H "Authorization: Bearer $TOKEN" \
+     -d '{"url": "https://backend.internal.example:8443"}'
+```
+
+```json
+{
+  "host": "backend.internal.example",
+  "port": 8443,
+  "chain": [
+    { "index": 0, "subject": "CN=backend.internal.example", "issuer": "CN=Example Issuing CA",
+      "notBefore": "2026-06-01T00:00:00Z", "notAfter": "2027-06-01T00:00:00Z",
+      "ca": false, "selfSigned": false, "sha256": "4F:1A:…", "alias": "backend.internal.example",
+      "alreadyTrusted": false, "pem": "-----BEGIN CERTIFICATE-----\n…" },
+    { "index": 1, "subject": "CN=Example Issuing CA", "issuer": "CN=Example Root CA",
+      "ca": true, "sha256": "9F:3C:…", "alias": "example_issuing_ca", "alreadyTrusted": false, "…": "…" }
+  ],
+  "next": "Nothing was added. Check the fingerprint of the certificate to trust, then POST again with \"sha256\"."
+}
+```
+
+`url` accepts `host`, `host:port` or an `https://` URL; the port defaults to `443`, and a path or
+query is ignored. The chain is listed leaf first, as the endpoint sent it; endpoints rarely send
+their root.
+
+**2. Add.** Send the same `url` and the SHA-256 of the certificate to trust:
+
+```bash
+curl -X POST http://localhost:8381/info/truststore/fetch \
+     -H "Authorization: Bearer $TOKEN" \
+     -d '{"url": "https://backend.internal.example:8443", "sha256": "9F:3C:…"}'
+```
+
+CAPI fetches the chain again and adds the certificate with that fingerprint, if the endpoint still
+presents it. The fingerprint is accepted with or without colons, in any case.
+
+The fingerprint is what makes this safe. Trusting whatever an endpoint presents would also trust a
+man-in-the-middle sitting between CAPI and the endpoint at that moment, on every node. **Check the
+fingerprint against a source you trust** (the endpoint's owner, or the certificate as a browser on
+another network sees it) before the second call.
+
+It also picks which certificate is trusted:
+
+- **The endpoint's own certificate** (`index` 0) trusts only that endpoint, and must be added again
+  each time it is renewed.
+- **An issuing CA** from the chain trusts every certificate that CA signs. That survives renewals,
+  but avoid it for a public CA: CAPI would then trust any server it issued a certificate to.
+
+| Status | Meaning |
+| --- | --- |
+| `200` | Preview returned, or certificate added |
+| `400` | Body is not JSON, `url` is missing or not `https`, or `sha256` is not 64 hex digits |
+| `403` | The admin listener is not authenticated (`admin.protected: false`) |
+| `404` | Truststore not enabled, or Consul KV not configured |
+| `409` | The endpoint does not present a certificate with that fingerprint now, or its alias is already in the truststore |
+| `502` | The endpoint could not be reached or did not complete a TLS handshake (4 s connect and 4 s handshake timeouts) |
+| `503` | Too many fetches already in progress on this node |
+
+The call needs an authenticated admin listener, the preview included, because it makes the node
+open a connection to an address the caller chooses. The node you call is the one that connects, so
+call one that can reach the endpoint. The certificate is added through Consul KV like a `PUT`, so
+every node picks it up.
+
+`/info/truststore` accepts `GET` and `PUT` only, `/info/truststore/fetch` accepts `POST` only, and `/info/truststore/{alias}` accepts `DELETE` only; anything else returns `405` with an `Allow` header.
 
 ### WebSocket Routes
 
