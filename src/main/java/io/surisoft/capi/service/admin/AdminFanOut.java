@@ -34,10 +34,17 @@ public class AdminFanOut {
     private final Supplier<HttpClient> httpClient;
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final Duration timeout;
+    /** Set on an HTTPS node: the caller's token is never sent to a peer over plain HTTP. */
+    private final boolean requireTls;
 
     public AdminFanOut(Supplier<HttpClient> httpClient, Duration timeout) {
+        this(httpClient, timeout, false);
+    }
+
+    public AdminFanOut(Supplier<HttpClient> httpClient, Duration timeout, boolean requireTls) {
         this.httpClient = httpClient;
         this.timeout = timeout;
+        this.requireTls = requireTls;
     }
 
     /**
@@ -96,6 +103,12 @@ public class AdminFanOut {
     }
 
     public CompletableFuture<NodeResult> get(AdminNode node, String path, String authorization) {
+        if (requireTls && authorization != null && !"https".equals(node.scheme())) {
+            // AdminNodeDirectory already dials peers of an HTTPS node over HTTPS; this keeps that
+            // promise for any node list, wherever it came from.
+            return CompletableFuture.completedFuture(new NodeResult(node, 0, null,
+                    "refused: this node's admin API is HTTPS and the peer's is not; the token is not sent over plain HTTP"));
+        }
         HttpRequest request;
         try {
             HttpRequest.Builder builder = HttpRequest.newBuilder()

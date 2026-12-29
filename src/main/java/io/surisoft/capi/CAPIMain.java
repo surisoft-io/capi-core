@@ -239,7 +239,8 @@ public class CAPIMain {
         io.surisoft.capi.service.admin.AdminNodeDirectory directory = new io.surisoft.capi.service.admin.AdminNodeDirectory(
                 adminConsul, startup::getConsulHttpClient, cluster, self, nodeTimeout);
         io.surisoft.capi.service.admin.AdminFanOut fanOut =
-                new io.surisoft.capi.service.admin.AdminFanOut(peerHttpClient(startup, cfg, scheme, address), nodeTimeout);
+                new io.surisoft.capi.service.admin.AdminFanOut(peerHttpClient(startup, cfg, scheme, address), nodeTimeout,
+                        "https".equals(scheme));
         AdminMcpGateway gateway = new AdminMcpGateway(cfg.getPort(), startup.getUndertowSslContext(),
                 new io.surisoft.capi.service.admin.AdminMcpTools(directory, fanOut),
                 startup.getHttpUtils(), admin.getGroup(), capiConfiguration);
@@ -585,6 +586,7 @@ public class CAPIMain {
                     loadBalancer,
                     startup.getMcpServerClient()
             );
+            mcpGateway.setPathBlocklist(pathBlocklist);
             // Resources / Prompts passthrough — only meaningful when at least one
             // upstream MCP server is registered (mcp-type=server). Wiring here is
             // unconditional; the registries return empty when no such service exists.

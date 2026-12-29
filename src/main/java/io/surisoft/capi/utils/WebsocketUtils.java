@@ -101,13 +101,36 @@ public class WebsocketUtils {
         return builder.build();
     }
 
-    public String normalizePathForForwarding(WebsocketClient websocketClient, String path) {
-        String pathWithoutCapiContext = path.replaceFirst(websocketConfiguration.getContextPath(), "/");
-        pathWithoutCapiContext = pathWithoutCapiContext.replaceAll(websocketClient.getServiceId(), "");
-        if(websocketClient.getRootContext() != null && !websocketClient.getRootContext().isEmpty()) {
-            return  websocketClient.getRootContext() + pathWithoutCapiContext;
+    /**
+     * The path to forward to the backend: {@code rawPath} — the request URI as received, still
+     * percent-encoded — with the CAPI context and the service id removed as one literal prefix, and
+     * the root context prepended when one is set.
+     *
+     * <p>Two earlier mistakes are what this shape avoids. It used to work on the <em>decoded</em>
+     * path, so {@code %0d%0a} reached the backend as a real CR LF and split the request; and it removed
+     * the service id with {@code replaceAll}, a regular expression applied anywhere in the path, so
+     * {@code /actu/svc/grpator} became {@code /actuator} after the blocklist had passed it. REST
+     * builds its forward path the same way ({@code RestGateway.normalizePathForForwarding}).
+     *
+     * @return the forward path, or null when {@code rawPath} does not start with the prefix as whole
+     *         segments — the prefix itself was percent-encoded, so the path that was routed and
+     *         authorized is not the one that would be sent; the caller refuses it with 400
+     */
+    @Nullable
+    public String normalizePathForForwarding(WebsocketClient websocketClient, String rawPath) {
+        String context = normalizeCapiContextPath();
+        String prefix = (context.equals("/") ? "" : context) + websocketClient.getServiceId();
+        if (rawPath == null || !rawPath.startsWith(prefix)) {
+            return null;
         }
-        return pathWithoutCapiContext.replaceAll(websocketClient.getServiceId(), "");
+        String remainder = rawPath.substring(prefix.length());
+        if (!remainder.isEmpty() && remainder.charAt(0) != '/') {
+            return null; // /capi/svc/grpX is not under /capi/svc/grp
+        }
+        if (websocketClient.getRootContext() != null && !websocketClient.getRootContext().isEmpty()) {
+            return websocketClient.getRootContext() + remainder;
+        }
+        return remainder;
     }
 
     public String normalizeBaseContextName() {

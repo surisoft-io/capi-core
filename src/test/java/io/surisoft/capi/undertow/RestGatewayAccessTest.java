@@ -252,6 +252,40 @@ class RestGatewayAccessTest {
         assertEquals(200, status("/private", bearer(GROUP)));
     }
 
+    /**
+     * 2026-12-29 scan, H2: with the default {@code rejectDotSegments: false}, a {@code ..} segment
+     * satisfied a {@code {param}} template, so {@code /files/../admin} was authorized as the anonymous
+     * {@code GET /files/{dir}/{name}} and forwarded for a normalising backend to serve as {@code /admin}.
+     */
+    @Test
+    void dotSegment_neverSatisfiesATemplateParameter() throws Exception {
+        Paths paths = new Paths();
+        paths.addPathItem("/files/{dir}/{name}", new PathItem().get(new Operation()));
+        paths.addPathItem("/admin", new PathItem().get(new Operation()
+                .security(List.of(new SecurityRequirement().addList("bearer")))));
+        service(false, GROUP, null).setOpenAPI(new OpenAPI().paths(paths));
+        start();
+
+        assertEquals(200, rawStatus("/files/reports/q4.pdf"));
+        assertEquals(400, rawStatus("/files/../admin"), "no operation matches, so the call is not allowed");
+        assertEquals(400, rawStatus("/files/./admin"));
+        assertEquals(400, rawStatus("/files/%2e%2e/admin"), "decoded before matching");
+        assertEquals(400, rawStatus("/files/..;x=1/admin"), "path parameters do not hide it");
+        assertEquals(List.of("/files/reports/q4.pdf"), seen);
+    }
+
+    /** Status of a GET sent verbatim: java.net.http may normalise dot-segments away before sending. */
+    private int rawStatus(String path) throws Exception {
+        try (java.net.Socket socket = new java.net.Socket("localhost", port)) {
+            socket.setSoTimeout(5_000);
+            socket.getOutputStream().write(("GET /api/orders/v1" + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                    .getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+            String statusLine = new java.io.BufferedReader(new java.io.InputStreamReader(socket.getInputStream(),
+                    java.nio.charset.StandardCharsets.ISO_8859_1)).readLine();
+            return Integer.parseInt(statusLine.split(" ")[1]);
+        }
+    }
+
     /** The case that motivated the gate: before it, OPA refused every anonymous operation. */
     @Test
     void notSecured_spec_withPolicy_anonymousOperationsStayAnonymous() throws Exception {

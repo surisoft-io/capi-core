@@ -111,7 +111,11 @@ public class AdminNodeDirectory {
             if (id.isEmpty() || address.isEmpty() || port <= 0) {
                 continue;
             }
-            String scheme = "https".equals(meta.path(Constants.CAPI_ADMIN_META_SCHEME).asText()) ? "https" : "http";
+            // An HTTPS node only ever dials peers over HTTPS: the caller's admin token is attached to
+            // every fan-out request, and a peer's own meta (a missing or forged admin-scheme) must not
+            // be able to downgrade that to clear text. Only an HTTP node reads the scheme from meta.
+            String scheme = "https".equals(self.scheme())
+                    || "https".equals(meta.path(Constants.CAPI_ADMIN_META_SCHEME).asText()) ? "https" : "http";
             nodes.add(new AdminNode(id, address, port, scheme, id.equals(self.id())));
         }
         return nodes;

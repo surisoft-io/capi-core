@@ -68,6 +68,7 @@ build/
 # These document unfixed vulnerabilities with working reproductions, on a public repo.
 SECURITY-REVIEW-*.md
 security-review-*.md
+*security-scan-*.pdf
 # Root TODO.md is titled "CAPI Gateway — Security TODO": 11 unfixed findings with exact
 # file:line references and impact statements. Same risk class as the review documents.
 /TODO.md

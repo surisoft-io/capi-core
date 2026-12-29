@@ -120,8 +120,15 @@ public class WebsocketGateway {
                                         int refusal = authorize(websocketClient, httpServerExchange);
                                         if (refusal == 0) {
                                             log.debug(ErrorMessage.IS_AUTHORIZED, httpServerExchange.getRequestPath());
-                                            httpServerExchange.setRequestURI(websocketUtils.normalizePathForForwarding(websocketClient, requestPath));
-                                            httpServerExchange.setRelativePath(websocketUtils.normalizePathForForwarding(websocketClient, requestPath));
+                                            // Built from the raw URI, never the decoded path: see normalizePathForForwarding.
+                                            String forwardPath = websocketUtils.normalizePathForForwarding(websocketClient, RestGateway.rawPath(httpServerExchange));
+                                            if (forwardPath == null) {
+                                                httpServerExchange.setStatusCode(Constants.BAD_REQUEST_CODE);
+                                                httpServerExchange.endExchange();
+                                                return;
+                                            }
+                                            httpServerExchange.setRequestURI(forwardPath, false);
+                                            httpServerExchange.setRelativePath(forwardPath);
                                             websocketClient.getHttpHandler().handleRequest(httpServerExchange);
                                         } else {
                                             log.debug(ErrorMessage.IS_NOT_AUTHORIZED, httpServerExchange.getRequestPath());

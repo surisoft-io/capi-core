@@ -139,12 +139,16 @@ public final class PathBlocklist {
                 .increment();
     }
 
-    static List<String> canonicalSegments(String path) {
-        String p = path;
-        int cut = indexOfAny(p, '?', '#');
-        if (cut >= 0) {
-            p = p.substring(0, cut);
+    /**
+     * {@code s} percent-decoded repeatedly until it stops changing (bounded), so a check on the result
+     * sees what a backend that decodes more than once would see: {@code %252e%252e} becomes {@code ..}.
+     * Lenient — a malformed escape is kept literally. For checks only; never forward the result.
+     */
+    public static String decodeFully(@Nullable String s) {
+        if (s == null) {
+            return null;
         }
+        String p = s;
         for (int i = 0; i < MAX_DECODE_PASSES && p.indexOf('%') >= 0; i++) {
             String decoded = percentDecode(p);
             if (decoded.equals(p)) {
@@ -152,6 +156,16 @@ public final class PathBlocklist {
             }
             p = decoded;
         }
+        return p;
+    }
+
+    static List<String> canonicalSegments(String path) {
+        String p = path;
+        int cut = indexOfAny(p, '?', '#');
+        if (cut >= 0) {
+            p = p.substring(0, cut);
+        }
+        p = decodeFully(p);
         p = p.replace('\\', '/').toLowerCase(Locale.ROOT);
 
         List<String> segments = new ArrayList<>();

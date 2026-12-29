@@ -118,6 +118,14 @@ public final class CAPIProxyHandler implements HttpHandler {
     }
 
     public void handleRequest(final HttpServerExchange exchange) throws Exception {
+        // Last line of defence for every listener: the request target goes onto the backend socket
+        // byte for byte, so it must already be in wire form. Checked before a backend is picked, so a
+        // refused request never takes a pooled connection.
+        if (!isWireSafe(exchange.getRequestURI()) || !isWireSafe(exchange.getQueryString())) {
+            log.debugf("Refused to proxy a request target that is not in wire form");
+            sendProxyError(exchange, StatusCodes.BAD_REQUEST, "Bad request");
+            return;
+        }
         final LoadBalancingProxyClient.ProxyTarget target = proxyClient.findTarget(exchange);
 
         if (target == null) {
@@ -149,8 +157,45 @@ public final class CAPIProxyHandler implements HttpHandler {
         exchange.dispatch(exchange.isInIoThread() ? SameThreadExecutor.INSTANCE : exchange.getIoThread(), clientHandler);
     }
 
+    /**
+     * Whether {@code s} contains only visible US-ASCII ({@code 0x21}–{@code 0x7e}), the only characters
+     * an HTTP/1.1 request target may carry unescaped (RFC 9112 §3.2, RFC 3986).
+     *
+     * <p>Undertow's HTTP/1.1 client writes the target as {@code (byte) path.charAt(i)} with no checks,
+     * so a decoded CR LF in it splits the request line into extra requests the backend executes,
+     * and a char above {@code 0xFF} is truncated to its low byte ({@code U+010D} becomes {@code 0x0D}).
+     * That is why this compares chars, never encoded bytes. A null or empty value is safe.
+     */
+    static boolean isWireSafe(String s) {
+        if (s == null) {
+            return true;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < 0x21 || c > 0x7e) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Whether an Upgrade header value offers {@code h2c}, in any case and anywhere in its token list. */
+    static boolean isH2cUpgrade(String upgrade) {
+        if (upgrade == null) {
+            return false;
+        }
+        for (String token : upgrade.split(",")) {
+            if (token.trim().equalsIgnoreCase("h2c")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** The Connection tokens that are not header names; anything else in Connection names a header. */
     private static final Set<String> CONNECTION_OPTIONS = Set.of("close", "keep-alive", "upgrade");
+
+    private static final HttpString HTTP2_SETTINGS = new HttpString("HTTP2-Settings");
 
     /**
      * Headers the Connection header names as hop-by-hop (RFC 9110 §7.6.1), lowercased. Upgrade is
@@ -404,7 +449,10 @@ public final class CAPIProxyHandler implements HttpHandler {
                 exchange.getRequestHeaders().remove("CapiSelectedHost");
 
                 String targetURI = exchange.getRequestURI();
-                if (exchange.isHostIncludedInRequestURI()) {
+                // Only a URI that really carries a scheme and authority has one to strip. A listener that
+                // rewrote the URI to a path but left the host-included flag set must not have "//" in
+                // that path taken for "scheme://" — /a//b/c would be sent as /c.
+                if (exchange.isHostIncludedInRequestURI() && !targetURI.startsWith("/")) {
                     int uriPart = targetURI.indexOf("//");
                     if (uriPart != -1) {
                         uriPart = targetURI.indexOf("/", uriPart + 2);
@@ -441,9 +489,12 @@ public final class CAPIProxyHandler implements HttpHandler {
                     //we don't want to close the connection to the backend
                     outboundRequestHeaders.put(Headers.CONNECTION, "keep-alive");
                 }
-                if ("h2c".equals(exchange.getRequestHeaders().getFirst(Headers.UPGRADE))) {
-                    //we don't allow h2c upgrade requests to be passed through to the backend
-                    exchange.getRequestHeaders().remove(Headers.UPGRADE);
+                if (isH2cUpgrade(inboundRequestHeaders.getFirst(Headers.UPGRADE))) {
+                    // We don't allow h2c upgrade requests to be passed through to the backend. Removed
+                    // from the OUTBOUND map: by now copyHeaders has already copied them there, so
+                    // removing them from the inbound one (as before) let the upgrade through.
+                    outboundRequestHeaders.remove(Headers.UPGRADE);
+                    outboundRequestHeaders.remove(HTTP2_SETTINGS);
                     outboundRequestHeaders.put(Headers.CONNECTION, "keep-alive");
                 }
 

@@ -437,8 +437,9 @@ capi:
 ```
 
 Any request whose path contains a listed rule gets `404` on the REST, WebSocket and WebDAV
-listeners. MCP and gRPC are not covered: MCP only calls the operations a spec declares, and gRPC
-routes by header, not by path.
+listeners. On the MCP listener, a tool promoted from an OpenAPI operation whose resolved REST path
+(arguments included) matches a rule is answered as an unknown tool (since 2.26). gRPC is not covered:
+it routes by header, not by path.
 
 **How a rule matches**
 

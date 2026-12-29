@@ -19,6 +19,7 @@ import io.surisoft.capi.service.OpenApiCallBuilder;
 import io.surisoft.capi.tracer.McpTracer;
 import io.surisoft.capi.utils.Constants;
 import io.surisoft.capi.utils.HttpUtils;
+import io.surisoft.capi.utils.PathBlocklist;
 import jakarta.annotation.Nullable;
 import io.undertow.Undertow;
 import io.undertow.UndertowOptions;
@@ -71,6 +72,7 @@ public class McpGateway implements AutoCloseable {
     private final AccessGate accessGate;
     private final OpenApiCallBuilder openApiCallBuilder = new OpenApiCallBuilder();
     private McpTracer mcpTracer;
+    private PathBlocklist pathBlocklist = PathBlocklist.EMPTY;
     private McpResourceRegistry resourceRegistry;
     private McpPromptRegistry promptRegistry;
     private Undertow server;
@@ -112,6 +114,14 @@ public class McpGateway implements AutoCloseable {
 
     public void setMcpTracer(McpTracer mcpTracer) {
         this.mcpTracer = mcpTracer;
+    }
+
+    /**
+     * The emergency blocklist ({@code capi.blockedPaths}). Applied to the REST path a promoted tool
+     * resolves to, so a path blocked on the REST listener cannot be reached as a tool instead.
+     */
+    public void setPathBlocklist(PathBlocklist pathBlocklist) {
+        this.pathBlocklist = pathBlocklist != null ? pathBlocklist : PathBlocklist.EMPTY;
     }
 
     public void setResourceRegistry(McpResourceRegistry resourceRegistry) {
@@ -513,6 +523,15 @@ public class McpGateway implements AutoCloseable {
                 opaMethod = tool.getHttpMethod();
                 opaPath = restPathOf(service, tool, params.get("arguments"));
             }
+            // Answered like an unknown tool, as REST answers a blocked path like an unknown route.
+            String blockedBy = opaPath == null ? null : pathBlocklist.match(opaPath);
+            if (blockedBy != null) {
+                log.debug("MCP tool {} blocked by capi.blockedPaths rule {}", toolName, blockedBy);
+                if (mcpTracer != null) mcpTracer.setOutcome(span, Constants.CAPI_OUTCOME_TOOL_NOT_FOUND);
+                sendJsonRpc(exchange, StatusCodes.OK,
+                        JsonRpcResponse.error(request.getId(), Constants.JSONRPC_INVALID_PARAMS, "Tool not found: " + toolName));
+                return;
+            }
             AccessGate.Decision access = authorizeTool(exchange, service, tool, opaMethod, opaPath);
             if (!access.allowed()) {
                 if (mcpTracer != null) mcpTracer.setOutcome(span, Constants.CAPI_OUTCOME_POLICY_DENIED);
@@ -598,6 +617,13 @@ public class McpGateway implements AutoCloseable {
     private static final AccessGate.Decision OPEN = new AccessGate.Decision(AccessGate.Outcome.ALLOWED, null, null);
 
     /**
+     * A service that REST protects with an API key alone ({@code api-key-enabled}, not {@code secured}).
+     * The MCP listener does not take API keys, so its tools are neither listed nor callable here.
+     */
+    static final AccessGate.Decision API_KEY_ONLY = new AccessGate.Decision(AccessGate.Outcome.FORBIDDEN,
+            "This service requires an API key, which the MCP gateway does not accept", null);
+
+    /**
      * Whether this request may use the service: the shared {@link AccessGate}, so the MCP gateway
      * applies exactly the rules of REST, WebSocket and gRPC — {@code secured} needs a
      * {@code subscription-group} or an {@code opa-rego}, the token is verified before any policy
@@ -639,6 +665,11 @@ public class McpGateway implements AutoCloseable {
     private AccessGate.Decision authorizeTool(HttpServerExchange exchange, Service service, @Nullable McpTool tool,
                                               @Nullable String method, @Nullable String path) {
         ServiceMeta meta = service.getServiceMeta();
+        // Before anything else: on REST such a service answers 403 "API key required" to every call
+        // without a key, and the access gate below would find no rule and let the call through.
+        if (meta.isApiKeyEnabled() && !meta.isSecured()) {
+            return API_KEY_ONLY;
+        }
         String opaRego = meta.getOpaRego() == null || meta.getOpaRego().isBlank() ? null : meta.getOpaRego();
         boolean fromSpec = tool != null && tool.isOpenApiPromoted();
         boolean operationSecured = fromSpec && tool.isOperationSecured();

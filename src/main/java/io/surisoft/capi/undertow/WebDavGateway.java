@@ -43,9 +43,12 @@ public class WebDavGateway {
 
     private static final Logger log = LoggerFactory.getLogger(WebDavGateway.class);
 
-    /** Verbs that modify the collection. Refused outright on a {@code webdav-read-only} service. */
-    private static final Set<String> MUTATING_METHODS = Set.of(
-            "PUT", "DELETE", "POST", "MKCOL", "COPY", "MOVE", "LOCK", "UNLOCK", "PROPPATCH", "PATCH");
+    /**
+     * The only verbs a {@code webdav-read-only} service accepts. An allow-list: the deny-list it
+     * replaced missed extension verbs that write ({@code ACL}, {@code BIND}, {@code MKCALENDAR}, …),
+     * and any verb a future RFC adds would have been let through by default.
+     */
+    private static final Set<String> READ_ONLY_METHODS = Set.of("GET", "HEAD", "OPTIONS", "PROPFIND");
 
     private static final HttpString DAV_DEPTH = new HttpString(Constants.WEBDAV_HEADER_DEPTH);
     /** Carries a token resolved from the session path prefix to the authorization gate. */
@@ -145,6 +148,12 @@ public class WebDavGateway {
         // string this survives the client deriving a parent-collection URL by truncating the filename,
         // which is the only reason the first request authenticated and nothing after it did.
         requestPath = consumeSessionPath(exchange, requestPath);
+        if (requestPath == null) {
+            log.debug("WebDAV request rejected, session prefix percent-encoded in the request URI");
+            exchange.setStatusCode(Constants.BAD_REQUEST_CODE);
+            exchange.endExchange();
+            return;
+        }
 
         // Host first, then path — a service that opted into a hostname is never also path-reachable.
         WebDavClient client = resolveByHost(exchange);
@@ -190,14 +199,16 @@ public class WebDavGateway {
         // dot-segment guard matters more here than on REST. Reuses RestGateway's segment-wise check
         // (a pure static in this package) rather than a second copy that could drift from it. The
         // Destination gets the same check, and its own authorization, in checkDestination().
-        if (RestGateway.containsDotSegment(requestPath)) {
+        // Decoded to a fixed point first: Undertow decodes once, so %252e%252e arrives as the segment
+        // %2e%2e, which a backend that decodes again (httpd, nginx) resolves to "..".
+        if (RestGateway.containsDotSegment(PathBlocklist.decodeFully(requestPath))) {
             log.debug("WebDAV request rejected, dot segment in path: {}", requestPath);
             exchange.setStatusCode(Constants.BAD_REQUEST_CODE);
             exchange.endExchange();
             return;
         }
 
-        if (client.isReadOnly() && MUTATING_METHODS.contains(method)) {
+        if (client.isReadOnly() && !READ_ONLY_METHODS.contains(method)) {
             log.debug("WebDAV {} refused on read-only service {}", method, client.getServiceId());
             exchange.setStatusCode(Constants.FORBIDDEN_CODE);
             exchange.endExchange();
@@ -225,8 +236,11 @@ public class WebDavGateway {
             httpUtils.stripQueryParameterToken(exchange);
         }
 
-        if (!hostMode) {
-            stripServicePrefix(exchange, client);
+        if (!hostMode && !stripServicePrefix(exchange, client)) {
+            log.debug("WebDAV request rejected, service prefix percent-encoded in the request URI");
+            exchange.setStatusCode(Constants.BAD_REQUEST_CODE);
+            exchange.endExchange();
+            return;
         }
 
         client.getHttpHandler().handleRequest(exchange);
@@ -239,9 +253,14 @@ public class WebDavGateway {
      * before routing. An unknown or expired id is left in place rather than stripped, so it falls
      * through to normal routing and fails as an ordinary unauthenticated request.
      *
-     * @return the path the rest of the handler should use
+     * <p>The decoded path keeps driving routing and authorization; the request URI — what is forwarded —
+     * is cut from the <em>raw</em> URI, so the backend gets the remainder still percent-encoded. Setting
+     * it to the decoded remainder, as before, put a decoded CR LF on the backend's request line.
+     *
+     * @return the path the rest of the handler should use, or null when the raw URI does not carry the
+     *         same prefix and id literally (part of it was percent-encoded): refused with 400
      */
-    private String consumeSessionPath(HttpServerExchange exchange, String requestPath) {
+    private @Nullable String consumeSessionPath(HttpServerExchange exchange, String requestPath) {
         String prefix = config.getSessionPathPrefix();
         if (sessionStore == null || prefix == null || prefix.isBlank() || !requestPath.startsWith(prefix)) {
             return requestPath;
@@ -257,10 +276,16 @@ public class WebDavGateway {
         if (remainder.isEmpty()) {
             remainder = "/";
         }
+        String rawPrefix = prefix + id;
+        String raw = RestGateway.rawPath(exchange);
+        if (!raw.startsWith(rawPrefix) || (raw.length() > rawPrefix.length() && raw.charAt(rawPrefix.length()) != '/')) {
+            return null;
+        }
+        String rawRemainder = raw.length() > rawPrefix.length() ? raw.substring(rawPrefix.length()) : "/";
         exchange.putAttachment(PATH_TOKEN, token);
         exchange.setRequestPath(remainder);
-        exchange.setRequestURI(remainder);
-        exchange.setRelativePath(remainder);
+        exchange.setRequestURI(rawRemainder, false);
+        exchange.setRelativePath(rawRemainder);
         return remainder;
     }
 
@@ -299,15 +324,21 @@ public class WebDavGateway {
     }
 
     /**
-     * Rewrites the exchange into backend path space by dropping {@code /{service}/{group}}, the same
-     * mechanism {@link RestGateway} uses before dispatching to the proxy.
+     * Rewrites the exchange into backend path space by dropping {@code /{service}/{group}} from the
+     * <em>raw</em> request URI as a literal prefix — the same mechanism {@link RestGateway} uses before
+     * dispatching to the proxy. The decoded path must never be forwarded: a decoded CR LF in it splits
+     * the backend request, and a decoded {@code %3f} or {@code %23} becomes a query or fragment.
+     *
+     * @return false when the raw URI does not start with the prefix as whole segments (it was
+     *         percent-encoded, so the path routed on is not the one that would be forwarded)
      */
-    private void stripServicePrefix(HttpServerExchange exchange, WebDavClient client) {
-        String requestPath = exchange.getRequestPath();
+    private boolean stripServicePrefix(HttpServerExchange exchange, WebDavClient client) {
+        String raw = RestGateway.rawPath(exchange);
         String prefix = client.getServiceId();
-        String remainder = requestPath.length() > prefix.length() && requestPath.startsWith(prefix)
-                ? requestPath.substring(prefix.length())
-                : "/";
+        if (!raw.startsWith(prefix) || (raw.length() > prefix.length() && raw.charAt(prefix.length()) != '/')) {
+            return false;
+        }
+        String remainder = raw.substring(prefix.length());
         if (remainder.isEmpty()) {
             remainder = "/";
         }
@@ -317,8 +348,9 @@ public class WebDavGateway {
         if (forwardPath.isEmpty()) {
             forwardPath = "/";
         }
-        exchange.setRequestURI(forwardPath);
+        exchange.setRequestURI(forwardPath, false);
         exchange.setRelativePath(forwardPath);
+        return true;
     }
 
     // ---- Depth bound ----
@@ -512,7 +544,7 @@ public class WebDavGateway {
             exchange.endExchange();
             return false;
         }
-        if (RestGateway.containsDotSegment(rawPath) || RestGateway.containsDotSegment(path)) {
+        if (RestGateway.containsDotSegment(PathBlocklist.decodeFully(rawPath))) {
             log.debug("WebDAV {} refused, dot segment in Destination: {}", exchange.getRequestMethod(), rawPath);
             exchange.setStatusCode(Constants.BAD_REQUEST_CODE);
             exchange.endExchange();

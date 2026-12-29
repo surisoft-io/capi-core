@@ -74,35 +74,49 @@ class WebsocketUtilsTest {
     // normalizePathForForwarding
     // ---------------------------------------------------------------
 
-    @Test
-    void normalizePathForForwarding_withoutRootContext_removesContextAndServiceId() {
+    private static WebsocketClient wsClient(String serviceId, String rootContext) {
         WebsocketClient client = new WebsocketClient();
-        client.setServiceId("my-service");
+        client.setServiceId(serviceId);
+        client.setRootContext(rootContext);
+        return client;
+    }
 
-        String result = websocketUtils.normalizePathForForwarding(client, "/ws/my-service/some/path");
-        // First replaceFirst removes /ws/* prefix, then replaces serviceId
-        assertNotNull(result);
-        assertFalse(result.contains("my-service"));
+    @Test
+    void normalizePathForForwarding_withoutRootContext_removesContextAndServiceIdOnce() {
+        assertEquals("/some/path", websocketUtils.normalizePathForForwarding(wsClient("/my-service/v1", null), "/ws/my-service/v1/some/path"));
+        assertEquals("", websocketUtils.normalizePathForForwarding(wsClient("/my-service/v1", null), "/ws/my-service/v1"));
     }
 
     @Test
     void normalizePathForForwarding_withRootContext_prependsRootContext() {
-        WebsocketClient client = new WebsocketClient();
-        client.setServiceId("my-service");
-        client.setRootContext("/api");
-
-        String result = websocketUtils.normalizePathForForwarding(client, "/ws/my-service/endpoint");
-        assertTrue(result.startsWith("/api"));
+        assertEquals("/api/endpoint", websocketUtils.normalizePathForForwarding(wsClient("/my-service/v1", "/api"), "/ws/my-service/v1/endpoint"));
     }
 
     @Test
     void normalizePathForForwarding_withEmptyRootContext_doesNotPrependRootContext() {
-        WebsocketClient client = new WebsocketClient();
-        client.setServiceId("my-service");
-        client.setRootContext("");
+        assertEquals("/endpoint", websocketUtils.normalizePathForForwarding(wsClient("/my-service/v1", ""), "/ws/my-service/v1/endpoint"));
+    }
 
-        String result = websocketUtils.normalizePathForForwarding(client, "/ws/my-service/endpoint");
-        assertNotNull(result);
+    /** 2026-12-29 scan, V3: the service id was removed with replaceAll, anywhere in the path. */
+    @Test
+    void normalizePathForForwarding_leavesTheServiceIdElsewhereInThePath() {
+        assertEquals("/actu/svc/grpator/env",
+                websocketUtils.normalizePathForForwarding(wsClient("/svc/grp", null), "/ws/svc/grp/actu/svc/grpator/env"));
+        assertEquals("/a/svc/grp", websocketUtils.normalizePathForForwarding(wsClient("/svc/grp", null), "/ws/svc/grp/a/svc/grp"));
+    }
+
+    /** 2026-12-29 scan, V1: the input is the raw URI, and it is forwarded still encoded. */
+    @Test
+    void normalizePathForForwarding_keepsPercentEncoding() {
+        assertEquals("/x%20HTTP/1.1%0d%0aHost:%20b",
+                websocketUtils.normalizePathForForwarding(wsClient("/svc/grp", null), "/ws/svc/grp/x%20HTTP/1.1%0d%0aHost:%20b"));
+    }
+
+    @Test
+    void normalizePathForForwarding_refusesAPrefixThatIsNotLiteralOrNotWholeSegments() {
+        assertNull(websocketUtils.normalizePathForForwarding(wsClient("/svc/grp", null), "/ws/sv%63/grp/x"), "encoded prefix");
+        assertNull(websocketUtils.normalizePathForForwarding(wsClient("/svc/grp", null), "/ws/svc/grpX/x"), "not a whole segment");
+        assertNull(websocketUtils.normalizePathForForwarding(wsClient("/svc/grp", null), "/other/svc/grp/x"), "other context");
     }
 
     // ---------------------------------------------------------------

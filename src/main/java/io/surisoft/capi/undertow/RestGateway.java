@@ -602,7 +602,10 @@ public class RestGateway {
                 httpErrorHandler.sendError(exchange, 400, "Bad request");
                 return;
             }
-            exchange.setRequestURI(forwardPath);
+            // false clears Undertow's host-included flag. setRequestURI(String) leaves it set for an
+            // absolute-form request (GET http://host/path), and CAPIProxyHandler would then take the
+            // first "//" in this path for a scheme separator: /a//b/c reached the backend as /c.
+            exchange.setRequestURI(forwardPath, false);
             exchange.setRelativePath(forwardPath);
             proxyWithTracing(exchange, restClient, requestPath);
 
@@ -917,11 +920,17 @@ public class RestGateway {
             // Compare without path parameters. Undertow keeps ";v=1" in the segment, Tomcat (and so
             // Spring Boot) strips it before routing: "admin;v=1" must match the literal "admin"
             // operation the backend will run, not a looser "{id}" one (CAPI-03).
-            if (defSeg.equals(withoutPathParameters(reqSegments[i]))) continue;
+            String reqSeg = withoutPathParameters(reqSegments[i]);
+            if (defSeg.equals(reqSeg)) continue;
             boolean isPathParam = defSeg.length() >= 2
                     && defSeg.charAt(0) == '{'
                     && defSeg.charAt(defSeg.length() - 1) == '}';
             if (!isPathParam) return false;
+            // A dot-segment is never a parameter value: a backend that resolves it walks out of the
+            // operation that was matched. /files/../admin would otherwise be authorized as an anonymous
+            // GET /files/{dir}/{name} and served as the protected /admin. Independent of
+            // rest.rejectDotSegments, which only decides whether such a path is refused outright.
+            if (reqSeg.equals(".") || reqSeg.equals("..")) return false;
         }
         return true;
     }

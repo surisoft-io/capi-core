@@ -488,7 +488,7 @@ users to click through it.
 | `opa-rego` | — | Policy consulted on every request |
 | `webdav-host` | — | Hostname for host routing; absent means path routing |
 | `webdav-shared-state` | `false` | Asserts shared storage **and** lock DB; required above one instance |
-| `webdav-read-only` | `false` | Refuse the mutating verbs |
+| `webdav-read-only` | `false` | Accept only `GET`, `HEAD`, `OPTIONS`, `PROPFIND` |
 | `response-timeout` | — | Per-service override of the wall-clock budget |
 
 ## Configuration reference

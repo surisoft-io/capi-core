@@ -146,6 +146,9 @@ Each node registers:
   restart, for example), the node registers again on the next tick.
 - On a graceful shutdown the node deregisters. A killed node drops out of discovery after 30 s and
   out of the catalog after 2 minutes.
+- A node whose own admin API is HTTPS dials every peer over HTTPS, whatever the peer's
+  `admin-scheme` says, and never sends the caller's token to a plain-HTTP peer (since 2.26). Only an
+  HTTP node reads `admin-scheme` to pick the scheme.
 - Peers are discovered with `GET /v1/health/service/capi-admin?passing=true` and filtered on
   `capi-cluster` — so several CAPI clusters can share one Consul. Cluster identity is the exact
   `instanceName` string.
